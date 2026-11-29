@@ -318,6 +318,38 @@ def test_stale_lock_from_a_dead_pid_is_removed(tmp_path, monkeypatch):
     assert not lock.exists()
 
 
+# No live process has this pid: inside the Windows DWORD range (OpenProcess
+# fails with ERROR_INVALID_PARAMETER), above any POSIX pid_max. Unlike a
+# just-waited child, no handle keeps a process object alive, which is the
+# state of a lock left behind by a reboot.
+NONEXISTENT_PID = 4_000_000_000
+
+
+def test_lock_with_a_nonexistent_pid_is_cleared(tmp_path, monkeypatch):
+    _pin_head(monkeypatch)
+    queue = (tmp_path / "jobs.json").resolve()
+    marker = tmp_path / "marker.txt"
+    assert job_queue.pid_is_alive(NONEXISTENT_PID) is False
+    lock = Path(str(queue) + ".lock")
+    lock.write_text(f"{NONEXISTENT_PID}\n", encoding="utf-8")
+    _write(
+        queue,
+        [
+            {
+                "id": "after_reboot",
+                "argv": _py(
+                    "from pathlib import Path\n"
+                    f"Path({str(marker)!r}).write_text('yes', encoding='utf-8')\n"
+                ),
+            }
+        ],
+    )
+
+    assert job_queue.main(["run", str(queue)]) == job_queue.EXIT_OK
+    assert marker.read_text(encoding="utf-8") == "yes"
+    assert not lock.exists()
+
+
 def test_pid_is_alive_for_this_process_and_a_finished_one():
     assert job_queue.pid_is_alive(os.getpid()) is True
     assert job_queue.pid_is_alive(2**63) is False

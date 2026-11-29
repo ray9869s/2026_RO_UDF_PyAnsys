@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from ro.mfbo_adapter import PillarDesign
+from ro import mfbo_drivers
 from ro.mfbo_drivers import DriverFailed, make_drivers, repo_root
 
 DESIGN = PillarDesign(d_p_mm=0.8, d_h_mm=0.0, d_f_mm=0.4)
@@ -223,3 +224,17 @@ def test_one_fluent_job_at_a_time(tmp_path):
     assert state["max"] == 1
     assert not first.is_alive()
     assert not second.is_alive()
+
+
+def test_driver_lock_with_a_nonexistent_pid_is_cleared(tmp_path):
+    # Windows DWORD range, above any POSIX pid_max: a lock left by a reboot.
+    nonexistent_pid = 4_000_000_000
+    assert mfbo_drivers._pid_is_alive(nonexistent_pid) is False
+    lock = tmp_path / "driver_logs" / "job.lock"
+    lock.parent.mkdir(parents=True)
+    lock.write_text(f"{nonexistent_pid}\n", encoding="utf-8")
+
+    mfbo_drivers._acquire_lock(lock)
+    assert lock.read_text(encoding="utf-8").strip() == str(os.getpid())
+    mfbo_drivers._release_lock(lock)
+    assert not lock.exists()

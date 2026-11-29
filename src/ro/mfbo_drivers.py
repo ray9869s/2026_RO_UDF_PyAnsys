@@ -474,19 +474,24 @@ def _windows_pid_is_alive(pid: int) -> bool:
     error_invalid_parameter = 87
     error_access_denied = 5
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    # A WINFUNCTYPE prototype does not inherit the DLL's use_last_error;
+    # without it get_last_error() stays 0 after a failed call.
     open_process = ctypes.WINFUNCTYPE(
-        wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD
+        wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD,
+        use_last_error=True,
     )(("OpenProcess", kernel32))
     get_exit_code = ctypes.WINFUNCTYPE(
-        wintypes.BOOL, wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)
+        wintypes.BOOL, wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD),
+        use_last_error=True,
     )(("GetExitCodeProcess", kernel32))
-    close_handle = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HANDLE)(
-        ("CloseHandle", kernel32)
-    )
+    close_handle = ctypes.WINFUNCTYPE(
+        wintypes.BOOL, wintypes.HANDLE, use_last_error=True
+    )(("CloseHandle", kernel32))
     handle = open_process(process_query_limited_information, False, pid)
     if not handle:
         error = ctypes.get_last_error()
         if error == error_invalid_parameter:
+            # No such process (e.g. a pid left in a lock across a reboot).
             return False
         if error == error_access_denied:
             return True
