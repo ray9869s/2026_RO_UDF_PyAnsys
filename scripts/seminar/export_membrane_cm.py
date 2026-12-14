@@ -1,4 +1,4 @@
-"""Export membrane face arrays for the seminar maps.
+"""Export membrane face arrays from seminar and MFBO leaves.
 
 For each leaf, copy the final case, final data, ``libudf``, and the UDF
 source into ``C:/ro_data_mfbo/seminar_figs/work/<geo>/``. The leaf is only
@@ -24,6 +24,7 @@ import argparse
 import csv
 import ctypes
 import json
+import math
 import os
 import shutil
 import sys
@@ -36,24 +37,22 @@ if str(_SCRIPTS_DIR) not in sys.path:
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from ro.domain_layout import DomainLayout  # noqa: E402
+from ro.campaign_matrix import PRODUCTION_MESH_ID_DEFAULT  # noqa: E402
+from ro.cp_concentration_stats import window_x_bounds  # noqa: E402
+from ro.domain_layout import DomainLayout, EvaluationWindow  # noqa: E402
+from ro.evaluation_window_table import select_evaluation_window  # noqa: E402
 from ro.fluent_launch import fluent_mpi_argument  # noqa: E402
 from ro.fluent_report_helpers import (  # noqa: E402
     mass_fraction_to_molar_concentration,
 )
+from ro.paths import leaf_data_root, mesh_dir, refuse_production_root  # noqa: E402
 from ro.solver_common import path_to_fluent_str  # noqa: E402
-from seminar.plot_membrane_cm import (  # noqa: E402
-    PRODUCTION_MESH_ID,
-    SEMINAR_GEO_IDS,
-    campaign_layout,
-    two_cell_crop,
-)
 
 import numpy as np  # noqa: E402
 
 FIG_DIR = Path("C:/ro_data_mfbo/seminar_figs")
 WORK_ROOT = FIG_DIR / "work"
-MESH_ID = PRODUCTION_MESH_ID
+MESH_ID = PRODUCTION_MESH_ID_DEFAULT
 RUN_ID = "u0p2_p6M"
 _LEAF_ROOT = "C:/ro_data_mfbo/campaign_reextract_v2/runs"
 LEAF_PATHS = (
@@ -63,6 +62,8 @@ LEAF_PATHS = (
     f"{_LEAF_ROOT}/pillar/P_p80_h15/{MESH_ID}/{RUN_ID}",
     f"{_LEAF_ROOT}/sin/S_a144_l3465/{MESH_ID}/{RUN_ID}",
 )
+SEMINAR_GEO_IDS = tuple(Path(leaf).parent.parent.name for leaf in LEAF_PATHS)
+SUMMARY_PATH = Path("post") / "reports" / "summary_metrics_wide.csv"
 WALLS = ("wall_bottom_mem", "wall_top_mem")
 PROCESSOR_COUNT = 4
 MIN_FREE_RAM_BYTES = 16 * 1024**3
@@ -114,7 +115,7 @@ def require_free_ram(available_bytes=None):
     return available
 
 
-def leaf_identity(leaf):
+def leaf_identity(leaf, *, allow_any_geo=False, require_udf=True):
     """Family, geo, mesh, and run from the leaf path, checked against its manifest."""
     directory = Path(leaf)
     identity = {
@@ -139,30 +140,45 @@ def leaf_identity(leaf):
     udf_name = payload.get("udf_version")
     if not isinstance(udf_name, str) or not udf_name.strip():
         matches = sorted(path.name for path in directory.glob("*_RO_UDF.c"))
-        if len(matches) != 1:
+        if len(matches) == 1:
+            udf_name = matches[0]
+        elif require_udf or matches:
             raise FileNotFoundError(
                 f"{directory} has no udf_version and {len(matches)} *_RO_UDF.c files."
             )
-        udf_name = matches[0]
+        else:
+            udf_name = None
     identity["udf_version"] = udf_name
-    if identity["geo_id"] not in SEMINAR_GEO_IDS:
+    if not allow_any_geo and identity["geo_id"] not in SEMINAR_GEO_IDS:
         raise ValueError(f"unexpected seminar geo_id {identity['geo_id']!r}.")
     return identity
 
 
-def leaf_artifacts(leaf, identity):
+def _artifact_paths(leaf, identity):
     directory = Path(leaf)
-    cas = directory / f"{identity['geo_id']}_{identity['run_id']}_final.cas.h5"
-    dat = directory / f"{identity['geo_id']}_{identity['run_id']}_final.dat.h5"
-    libudf = directory / "libudf"
-    udf = directory / identity["udf_version"]
-    missing = [str(path) for path in (cas, dat, libudf, udf) if not path.exists()]
+    stem = f"{identity['geo_id']}_{identity['run_id']}_final"
+    udf_name = identity["udf_version"]
+    return (
+        directory / f"{stem}.cas.h5",
+        directory / f"{stem}.dat.h5",
+        directory / "libudf",
+        directory / udf_name if udf_name else None,
+    )
+
+
+def leaf_artifacts(leaf, identity):
+    paths = _artifact_paths(leaf, identity)
+    missing = [
+        str(path) if path is not None else "UDF source"
+        for path in paths
+        if path is None or not path.exists()
+    ]
     if missing:
         raise FileNotFoundError(
             "leaf is missing case, data, libudf, or UDF source: "
             + ", ".join(missing)
         )
-    return cas, dat, libudf, udf
+    return paths
 
 
 def _assert_scratch_outside_leaf(leaf, scratch):
@@ -179,10 +195,11 @@ def _assert_scratch_outside_leaf(leaf, scratch):
     return leaf_path, scratch_path
 
 
-def copy_leaf_to_scratch(leaf, scratch):
+def copy_leaf_to_scratch(leaf, scratch, *, allow_any_geo=False):
     """Copy the four artifacts. Does not write inside the leaf."""
     leaf_path, scratch_path = _assert_scratch_outside_leaf(leaf, scratch)
-    identity = leaf_identity(leaf_path)
+    refuse_production_root(scratch_path)
+    identity = leaf_identity(leaf_path, allow_any_geo=allow_any_geo)
     if scratch_path.name != identity["geo_id"]:
         raise ValueError(
             f"scratch directory must be named {identity['geo_id']}, "
@@ -212,95 +229,138 @@ def copy_leaf_to_scratch(leaf, scratch):
 
 def read_c_b_window(leaf):
     """``c_b_window_mol_m3`` from the leaf summary. The leaf is not written."""
-    path = Path(leaf) / "post" / "reports" / "summary_metrics_wide.csv"
-    with path.open(newline="", encoding="utf-8-sig") as handle:
-        rows = list(csv.DictReader(handle))
-    if len(rows) != 1:
-        raise ValueError(f"{path} should have one data row, got {len(rows)}.")
-    raw = (rows[0].get("c_b_window_mol_m3") or "").strip()
-    try:
-        value = float(raw)
-    except ValueError as exc:
-        raise ValueError(
-            f"{path} c_b_window_mol_m3 is not numeric: {raw!r}."
-        ) from exc
+    path = Path(leaf) / SUMMARY_PATH
+    value = _summary_number(path, _summary_row(path), "c_b_window_mol_m3")
     if not value > 0.0:
         raise ValueError(f"{path} c_b_window_mol_m3 must be positive, got {value!r}.")
     return value
 
 
-def _summary_row(leaf):
-    path = Path(leaf) / "post" / "reports" / "summary_metrics_wide.csv"
-    if not path.is_file():
-        return None
+def _summary_row(path):
     with path.open(newline="", encoding="utf-8-sig") as handle:
         rows = list(csv.DictReader(handle))
     if len(rows) != 1:
-        return None
+        raise ValueError(f"{path} should have one data row, got {len(rows)}.")
     return rows[0]
 
 
+def _summary_number(path, row, field):
+    raw = (row.get(field) or "").strip()
+    if not raw:
+        raise ValueError(f"{path} is missing required field {field!r}.")
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{path} {field} is not numeric: {raw!r}.") from exc
+    if not math.isfinite(value):
+        raise ValueError(f"{path} {field} is not finite: {raw!r}.")
+    return value
+
+
 def boundaries_from_summary(leaf, n_planes):
-    """Extract unit-cell boundary x, when the wide summary has every plane."""
-    row = _summary_row(leaf)
-    if row is None:
-        return None
-    values = []
-    for index in range(n_planes):
-        raw = (row.get(f"pp_unit_cell_boundary_{index}_x_m") or "").strip()
-        if not raw:
-            return None
-        try:
-            values.append(float(raw))
-        except ValueError:
-            return None
+    """Read all boundary x coordinates in streamwise order from the wide summary."""
+    path = Path(leaf) / SUMMARY_PATH
+    row = _summary_row(path)
+    values = [
+        _summary_number(path, row, f"pp_unit_cell_boundary_{index}_x_m")
+        for index in range(n_planes)
+    ]
+    if any(left >= right for left, right in zip(values, values[1:])):
+        raise ValueError(f"{path} unit-cell boundary coordinates must increase.")
     return values
 
 
-def _layout_from_manifest_payload(payload):
-    return DomainLayout(
-        n_buffer_in=int(payload["n_buffer_in"]),
-        n_active=int(payload["n_active_cells"]),
-        n_buffer_out=int(payload["n_buffer_out"]),
-        cell_length_x_m=float(payload["cell_length_x_m"]),
-        buffer_length_in_m=float(payload["buffer_length_in_m"]),
-        buffer_length_out_m=float(payload["buffer_length_out_m"]),
+def _layout_from_manifest(path, mesh_identity):
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"{path} is not a JSON object.")
+    for key, expected in zip(("family", "geo_id", "mesh_id"), mesh_identity):
+        if key in payload and payload[key] != expected:
+            raise ValueError(f"{path} {key}={payload[key]!r} does not match {expected!r}.")
+
+    counts = ("n_buffer_in", "n_active_cells", "n_buffer_out")
+    lengths = (
+        "cell_length_x_m",
+        "buffer_length_in_m",
+        "buffer_length_out_m",
+        "periodic_shift_y_m",
     )
+    values = {}
+    for field in counts + lengths:
+        raw = payload.get(field)
+        if raw is None or raw == "":
+            raise ValueError(f"{path} is missing required layout field {field!r}.")
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{path} has invalid layout field {field}={raw!r}.") from exc
+        if (
+            isinstance(raw, bool)
+            or not math.isfinite(value)
+            or value <= 0
+            or (field in counts and not value.is_integer())
+        ):
+            raise ValueError(f"{path} has invalid layout field {field}={raw!r}.")
+        values[field] = int(value) if field in counts else value
+    shift = values.pop("periodic_shift_y_m")
+    values["n_active"] = values.pop("n_active_cells")
+    return DomainLayout(**values), shift
 
 
 def resolve_layout(leaf, identity):
-    """Mesh layout from a sibling or production manifest, else the campaign pitch."""
-    parts = Path(leaf).parts
-    if "runs" in parts:
-        index = parts.index("runs")
-        sibling = (
-            Path(*parts[:index])
-            / "meshes"
-            / identity["family"]
-            / identity["geo_id"]
-            / identity["mesh_id"]
-            / "manifest.json"
-        )
+    """Use the leaf's sibling mesh manifest, then the configured mesh root."""
+    mesh_identity = (identity["family"], identity["geo_id"], identity["mesh_id"])
+    root = leaf_data_root(leaf)
+    sibling = None
+    if root is not None:
+        sibling = root.joinpath("meshes", *mesh_identity, "manifest.json")
         if sibling.is_file():
-            payload = json.loads(sibling.read_text(encoding="utf-8"))
-            shift = payload.get("periodic_shift_y_m")
-            if shift is None:
-                _layout, shift = campaign_layout(identity["geo_id"])
-            return _layout_from_manifest_payload(payload), float(shift)
+            return _layout_from_manifest(sibling, mesh_identity)
     try:
-        from ro.domain_layout import layout_from_mesh_manifest
-        from ro.paths import mesh_dir
-
-        directory = mesh_dir(
-            identity["family"], identity["geo_id"], identity["mesh_id"]
-        )
+        configured = mesh_dir(*mesh_identity) / "manifest.json"
     except ValueError:
-        directory = None
-    if directory is not None and (directory / "manifest.json").is_file():
-        record = layout_from_mesh_manifest(directory)
-        payload = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
-        return record.layout, float(payload["periodic_shift_y_m"])
-    return campaign_layout(identity["geo_id"])
+        configured = None
+    if configured is not None and configured.is_file():
+        return _layout_from_manifest(configured, mesh_identity)
+    candidates = ", ".join(str(path) for path in (sibling, configured) if path)
+    raise FileNotFoundError(
+        f"{leaf} has no mesh manifest for its layout. "
+        f"Looked for {candidates or 'a mesh manifest under RO_DATA_ROOT'}."
+    )
+
+
+def _export_crop(leaf, identity, layout, shift, boundaries):
+    geo_id = identity["geo_id"]
+    mesh_id = identity["mesh_id"]
+    if geo_id in SEMINAR_GEO_IDS and mesh_id == MESH_ID:
+        selection = select_evaluation_window(
+            geo_id=geo_id,
+            mesh_id=mesh_id,
+            n_active=layout.n_active,
+            cell_length_x_m=layout.cell_length_x_m,
+            legacy_3_cell_window=False,
+        )
+        lead = selection.n_lead_excluded
+    else:
+        path = Path(leaf) / SUMMARY_PATH
+        lead = _summary_number(path, _summary_row(path), "n_lead_excluded")
+        if not lead.is_integer() or not 0 <= lead < layout.n_active:
+            raise ValueError(f"{path} has invalid n_lead_excluded={lead!r} for {layout}.")
+        lead = int(lead)
+    # Report extraction applies the selected lead and sets trail to zero.
+    cells = EvaluationWindow(lead, 0).evaluation_cell_numbers(layout)[:2]
+    if len(cells) < 2:
+        raise ValueError(f"{leaf} evaluation window must contain at least two cells.")
+    x_min, x_max = window_x_bounds(boundaries, cells)
+    return {
+        "cells": cells,
+        "x_min_m": x_min,
+        "x_max_m": x_max,
+        "y_min_m": -shift / 2,
+        "y_max_m": shift / 2,
+        "cell_length_x_m": layout.cell_length_x_m,
+        "periodic_shift_y_m": shift,
+    }
 
 
 def _session_pid(session):
@@ -376,25 +436,14 @@ def _export_wall(extract, solver, zones, x_min, x_max, clip_name):
     }
 
 
-def export_open_session(extract, solver, setup, leaf, identity, case_file):
+def export_open_session(extract, solver, identity, case_file, boundaries, crop, c_b):
     """Read the copy and return the npz payload. Does not iterate or write."""
     solver.settings.file.read_case_data(file_name=path_to_fluent_str(case_file))
-    layout, shift = resolve_layout(leaf, identity)
-    boundaries = boundaries_from_summary(leaf, layout.n_total + 1)
-    crop = two_cell_crop(
-        identity["geo_id"],
-        layout=layout,
-        periodic_shift_y_m=shift,
-        mesh_id=identity["mesh_id"],
-        boundaries=boundaries,
-    )
-    if boundaries is None:
-        boundaries = layout.boundary_positions(0.0)
     x_min = float(boundaries[0]) - CLIP_PAD_M
     x_max = float(boundaries[-1]) + CLIP_PAD_M
     walls = {}
     for base_name in WALLS:
-        zones = _wall_zones(extract, setup, base_name)
+        zones = _wall_zones(extract, solver.settings.setup, base_name)
         prefix = "bottom" if base_name.endswith("bottom_mem") else "top"
         walls[prefix] = _export_wall(
             extract,
@@ -408,7 +457,6 @@ def export_open_session(extract, solver, setup, leaf, identity, case_file):
             f"{identity['geo_id']} {base_name}: {walls[prefix]['x'].size} faces",
             flush=True,
         )
-    c_b = read_c_b_window(leaf)
     payload = {
         "geo_id": np.asarray(identity["geo_id"]),
         "family": np.asarray(identity["family"]),
@@ -432,16 +480,52 @@ def export_open_session(extract, solver, setup, leaf, identity, case_file):
 
 def write_npz(payload, destination):
     path = Path(destination)
+    refuse_production_root(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(path, **payload)
     return path
 
 
-def export_leaf(leaf, work_root, fig_dir):
+def _npz_path(fig_dir, identity):
+    return Path(fig_dir) / f"{identity['geo_id']}_{identity['run_id']}_membrane_cm.npz"
+
+
+def _describe_leaf(leaf, fig_dir, *, allow_any_geo=False):
+    identity = leaf_identity(leaf, allow_any_geo=allow_any_geo, require_udf=False)
+    directory = Path(leaf)
+    cas, dat, libudf, udf = _artifact_paths(directory, identity)
+    summary = directory / SUMMARY_PATH
+    has_summary = summary.is_file()
+    print(f"leaf {directory}")
+    print("  identity " + " ".join(f"{key}={value}" for key, value in identity.items()))
+    for label, exists in (
+        ("case", cas.is_file()),
+        ("data", dat.is_file()),
+        ("libudf", libudf.is_dir()),
+        ("UDF source", udf is not None and udf.is_file()),
+        ("manifest", (directory / "manifest.json").is_file()),
+        ("summary", has_summary),
+    ):
+        print(f"  {label} {'exists' if exists else 'missing'}")
+    print(f"  output npz {_npz_path(fig_dir, identity)}")
+    layout, shift = resolve_layout(leaf, identity)
+    print(f"  layout {layout} periodic_shift_y_m={shift}")
+    if has_summary:
+        boundaries = boundaries_from_summary(leaf, layout.n_total + 1)
+        print(f"  boundary x (m) {boundaries}")
+
+
+def export_leaf(leaf, work_root, fig_dir, *, allow_any_geo=False):
     """Copy, launch, export, and close one leaf."""
-    identity = leaf_identity(leaf)
+    identity = leaf_identity(leaf, allow_any_geo=allow_any_geo)
+    layout, shift = resolve_layout(leaf, identity)
+    boundaries = boundaries_from_summary(leaf, layout.n_total + 1)
+    crop = _export_crop(leaf, identity, layout, shift, boundaries)
+    c_b = read_c_b_window(leaf)
+    destination = _npz_path(fig_dir, identity)
+    refuse_production_root(destination)
     scratch = Path(work_root) / identity["geo_id"]
-    _identity, case_file = copy_leaf_to_scratch(leaf, scratch)
+    _identity, case_file = copy_leaf_to_scratch(leaf, scratch, allow_any_geo=allow_any_geo)
     require_free_ram()
     pyfluent, extract = _load_extract()
     pyfluent.config.check_health_timeout = START_TIMEOUT_S
@@ -476,14 +560,11 @@ def export_leaf(leaf, work_root, fig_dir):
         payload = export_open_session(
             extract,
             solver,
-            solver.settings.setup,
-            leaf,
             identity,
             case_file,
-        )
-        destination = (
-            Path(fig_dir)
-            / f"{identity['geo_id']}_{identity['run_id']}_membrane_cm.npz"
+            boundaries,
+            crop,
+            c_b,
         )
         written = write_npz(payload, destination)
         solver.exit()
@@ -524,16 +605,25 @@ def build_parser():
     )
     parser.add_argument("--work-root", default=str(WORK_ROOT))
     parser.add_argument("--fig-dir", default=str(FIG_DIR))
+    parser.add_argument(
+        "--allow-any-geo", action="store_true", help="Accept geos outside the seminar set."
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true", help="Show leaf inputs, layout, and output path."
+    )
     return parser
 
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
     leaves = LEAF_PATHS if not args.leaf else tuple(args.leaf)
-    written = []
+    if args.dry_run:
+        for leaf in leaves:
+            _describe_leaf(leaf, args.fig_dir, allow_any_geo=args.allow_any_geo)
+        return 0
     for leaf in leaves:
-        written.append(export_leaf(leaf, args.work_root, args.fig_dir))
-    print(f"exported {len(written)} leaves")
+        export_leaf(leaf, args.work_root, args.fig_dir, allow_any_geo=args.allow_any_geo)
+    print(f"exported {len(leaves)} leaves")
     return 0
 
 

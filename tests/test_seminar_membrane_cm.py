@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import struct
 
@@ -20,6 +21,9 @@ EXPORT = load_module(
 )
 
 MESH = "max085_min006_cpg5_bl4_peel2"
+HF_MESH = "max085_min006_cpg5_bl12s4_peel2"
+HF_GEO = "MFP_d0600_h0150_f0400"
+HF_RUN = "u0p2_p6M_hfm"
 
 
 def _png_size(path):
@@ -141,21 +145,21 @@ def test_residual_history_is_log_y(tmp_path):
     )
 
 
-def _plant_leaf(root):
-    leaf = root / "runs" / "empty" / "REF_empty" / MESH / "u0p2_p6M"
+def _plant_leaf(root, family="empty", geo_id="REF_empty", mesh_id=MESH, run_id="u0p2_p6M"):
+    leaf = root / "runs" / family / geo_id / mesh_id / run_id
     leaf.mkdir(parents=True)
-    (leaf / "REF_empty_u0p2_p6M_final.cas.h5").write_bytes(b"case")
-    (leaf / "REF_empty_u0p2_p6M_final.dat.h5").write_bytes(b"data")
+    (leaf / f"{geo_id}_{run_id}_final.cas.h5").write_bytes(b"case")
+    (leaf / f"{geo_id}_{run_id}_final.dat.h5").write_bytes(b"data")
     (leaf / "libudf").mkdir()
     (leaf / "libudf" / "udf_names.c").write_text("ok", encoding="utf-8")
     (leaf / "260822_RO_UDF.c").write_text("source", encoding="utf-8")
     (leaf / "manifest.json").write_text(
         json.dumps(
             {
-                "family": "empty",
-                "geo_id": "REF_empty",
-                "mesh_id": MESH,
-                "run_id": "u0p2_p6M",
+                "family": family,
+                "geo_id": geo_id,
+                "mesh_id": mesh_id,
+                "run_id": run_id,
                 "udf_version": "260822_RO_UDF.c",
             }
         ),
@@ -168,6 +172,110 @@ def _plant_leaf(root):
         encoding="utf-8",
     )
     return leaf
+
+
+def _plant_layout(root, leaf, *, n_active, pitch, shift, omit=None):
+    manifest = root.joinpath("meshes", *leaf.parts[-4:-1], "manifest.json")
+    manifest.parent.mkdir(parents=True)
+    layout = {
+        "n_buffer_in": 1,
+        "n_active_cells": n_active,
+        "n_buffer_out": 2,
+        "cell_length_x_m": pitch,
+        "buffer_length_in_m": pitch,
+        "buffer_length_out_m": 2 * pitch,
+        "periodic_shift_y_m": shift,
+    }
+    layout.pop(omit, None)
+    manifest.write_text(json.dumps(layout), encoding="utf-8")
+
+
+def _plant_boundaries(leaf, boundaries, *, omit=None, mfbo=False):
+    summary = leaf / EXPORT.SUMMARY_PATH
+    row = {"c_b_window_mol_m3": 597.8}
+    if mfbo:
+        row.update(profile="mfbo", n_lead_excluded=3)
+    row.update({
+        f"pp_unit_cell_boundary_{index}_x_m": value
+        for index, value in enumerate(boundaries)
+    })
+    row.pop(omit, None)
+    with summary.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(row))
+        writer.writeheader()
+        writer.writerow(row)
+
+
+def test_dry_run_reports_seminar_and_hf_leaves_without_writing(
+    tmp_path, monkeypatch, capsys
+):
+    production = tmp_path / "production"
+    seminar = _plant_leaf(tmp_path / "campaign_reextract_v2")
+    mfbo_root = tmp_path / "mfbo3d"
+    hf = _plant_leaf(mfbo_root, "pillar", HF_GEO, HF_MESH, HF_RUN)
+    monkeypatch.setenv("RO_DATA_ROOT", str(production))
+    _plant_layout(production, seminar, n_active=9, pitch=0.003465, shift=0.003465)
+    _plant_boundaries(seminar, [i * 0.003465 for i in range(13)])
+    _plant_layout(production, hf, n_active=3, pitch=0.003, shift=0.003)
+    _plant_layout(mfbo_root, hf, n_active=7, pitch=0.004, shift=0.0035)
+    hf_boundaries = [0.00001 + i * 0.004 for i in range(11)]
+    _plant_boundaries(hf, hf_boundaries, mfbo=True)
+    (hf / f"{HF_GEO}_{HF_RUN}_final.dat.h5").unlink()
+    (hf / "manifest.json").unlink()
+    (hf / "260822_RO_UDF.c").unlink()
+
+    def unexpected_export(*args, **kwargs):
+        pytest.fail("dry-run entered the live export path")
+
+    monkeypatch.setattr(EXPORT, "export_leaf", unexpected_export)
+    before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    work = tmp_path / "work"
+    figs = tmp_path / "figs"
+    args = ["--dry-run", "--fig-dir", str(figs), "--work-root", str(work)]
+    assert EXPORT.main([*args, "--leaf", str(seminar)]) == 0
+    default_out = capsys.readouterr().out
+    with pytest.raises(ValueError, match="unexpected seminar geo_id"):
+        EXPORT.main([*args, "--leaf", str(hf)])
+    assert EXPORT.main([
+        *args, "--allow-any-geo", "--leaf", str(seminar), "--leaf", str(hf),
+    ]) == 0
+
+    seminar_out, hf_out = capsys.readouterr().out.split(f"leaf {hf}", 1)
+    assert seminar_out == default_out
+    assert "family=empty" in seminar_out and "geo_id=REF_empty" in seminar_out
+    for artifact in ("case", "data", "libudf", "UDF source", "manifest", "summary"):
+        assert f"{artifact} exists" in seminar_out
+    assert "n_active=9" in seminar_out
+    assert str(figs / "REF_empty_u0p2_p6M_membrane_cm.npz") in seminar_out
+    assert f"run_id={HF_RUN} mesh_id={HF_MESH} geo_id={HF_GEO} family=pillar" in hf_out
+    for artifact in ("case", "libudf", "summary"):
+        assert f"{artifact} exists" in hf_out
+    for artifact in ("data", "UDF source", "manifest"):
+        assert f"{artifact} missing" in hf_out
+    assert "n_active=7" in hf_out and "periodic_shift_y_m=0.0035" in hf_out
+    assert f"boundary x (m) {hf_boundaries}" in hf_out
+    assert str(figs / f"{HF_GEO}_{HF_RUN}_membrane_cm.npz") in hf_out
+    assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == before
+    assert not work.exists() and not figs.exists()
+
+    identity = EXPORT.leaf_identity(hf, allow_any_geo=True, require_udf=False)
+    layout, shift = EXPORT.resolve_layout(hf, identity)
+    boundaries = EXPORT.boundaries_from_summary(hf, layout.n_total + 1)
+    crop = EXPORT._export_crop(hf, identity, layout, shift, boundaries)
+    assert crop["cells"] == [5, 6]
+    assert (crop["x_min_m"], crop["x_max_m"]) == (hf_boundaries[4], hf_boundaries[6])
+
+
+@pytest.mark.parametrize("missing_field", [
+    "n_active_cells", "periodic_shift_y_m", "pp_unit_cell_boundary_10_x_m",
+])
+def test_hf_dry_run_names_missing_required_field(tmp_path, missing_field):
+    hf = _plant_leaf(tmp_path, "pillar", HF_GEO, HF_MESH, HF_RUN)
+    _plant_layout(tmp_path, hf, n_active=7, pitch=0.004, shift=0.0035, omit=missing_field)
+    _plant_boundaries(hf, [i * 0.004 for i in range(11)], omit=missing_field, mfbo=True)
+
+    with pytest.raises(ValueError, match=f"missing required .*{missing_field}"):
+        EXPORT.main(["--dry-run", "--allow-any-geo", "--leaf", str(hf)])
 
 
 def test_scratch_copy_does_not_touch_the_leaf(tmp_path):
