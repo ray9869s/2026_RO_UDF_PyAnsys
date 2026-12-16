@@ -1,0 +1,641 @@
+"""Plan, preflight, and sequential Windows host runner for the validation campaign."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import errno
+from importlib.metadata import PackageNotFoundError, version
+import json
+import math
+import os
+from pathlib import Path, PureWindowsPath
+import platform
+import shutil
+import subprocess
+import sys
+import time
+import traceback
+import uuid
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+REPO = SCRIPTS.parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from mfbo import job_queue
+from mfbo.validation_worker import Worker, bo_config, disk_check, evaluation_token, verify_bo_reference
+from ro.host_lock import host_lock_path
+from ro.mesh_spec import read_git_head
+from ro.report_binding import report_binding_status
+from ro.solver_common import sha256_file
+from ro.validation_analysis import (
+    bo_report, difference, factorial, history_series, interpolate, matched_comparison, ranking, thesis_check,
+)
+from ro.validation_campaign import (
+    CAMPAIGN, FINE, STANDARD, TARGET, UDF, UDF_SHA, Blocked, DiskBlocked, Unavailable, atomic_json,
+    benchmark_inventory, contained, inventory_counts, plan, planned_root_text,
+    r2_acceptance, read_object, resolved_sources, r4_sources, source_pair, workspace,
+)
+
+DEFAULT_ROOT = "C:/ro_data_mfbo/validation_20261216"
+DEFAULT_SOURCE = "C:/ro_data_mfbo"
+FIDELITY = REPO / "configs/mfbo_fidelity_table.3d_v1.json"
+SUCCESS = {"completed", "skipped"}
+TERMINAL = SUCCESS | {"failed", "unavailable"}
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def host_only(args):
+    if os.name != "nt":
+        raise ValueError("Only the plan command runs on WSL. Execution requires Windows Python.")
+    os.environ.pop("RO_PROCESS_SCAN", None)
+    os.environ["PYFLUENT_PROJECT_ROOT"] = str(REPO)
+    os.environ.pop("PYFLUENT_SKIP_VALIDATION", None)
+    root = workspace(args.root)
+    source = Path(args.sources)
+    if not source.is_absolute() or source.resolve() != source:
+        raise ValueError(f"Historical source root must be canonical: {source}")
+    if root == source or source.is_relative_to(root):
+        raise ValueError("Validation output and historical source paths overlap.")
+    return root, source
+
+
+def job_settings(job):
+    if job["group"] == "Q6":
+        from ro.mfbo_3d import draw_maximin_lhs
+
+        settings = bo_config(None, job)
+        points = draw_maximin_lhs(d_p_min_mm=.6, d_p_max_mm=1., d_h_min_mm=0., d_h_max_mm=.3,
+                                  d_f_mm=.4, candidate_grid=17, n=4, seed=job["seed"], m_min_mm=.006)
+        settings["resolved_initial_hf"] = [list(p.key()) for p in points]
+        settings["resolved_initial_lf"] = settings["resolved_initial_hf"] if job["method"] == "mfbo" else []
+        return settings
+    if job["group"] == "Q5":
+        return {"native_fidelity": job["level"], "udf": UDF, "processors": 50,
+                "mesh_family": "original_optimization", "shared_mesh_group": job["mesh_group"]}
+    if job["kind"] in ("travel_reference", "historical_extract"):
+        return {"pressure": "from_source_manifest", "window": "source_geometry_or_native_fidelity",
+                "diagnostics": "CP-A/B/C and membrane fields", "source_sha256": job.get("hashes")}
+    return {"udf": UDF, "processors": 50, "surface_min_mm": .006, "surface_max_mm": .035, "cpg": 5,
+            "base_bl": 4, "target_y1_um": 2, "membrane_layers_resolved": 5, "peel": 2,
+            "max_core_mm": .020 if job["mesh"] == FINE else .034, "bl_offset_method": "last-ratio",
+            "min_orthogonal_quality": .05, "max_aspect_ratio_non_prism": 150, "max_prism_aspect_ratio": 250,
+            "max_surface_skewness": .85, "solver_cap": 2000, "checkpoint_every": 200,
+            "residual_target": 1e-7, "qoi_change_tolerance": 1e-4, "qoi_samples": 100,
+            "cp_live": False, "gate": {"lmh_error": 1e-3, "mass_error": 1e-3, "continuity": 1e-4},
+            "window": "pillar_family_active_5_to_7" if job.get("dimensions") else "geometry_evaluation_window_table"}
+
+
+def display_plan(jobs, root, *, detailed):
+    if detailed:
+        print(json.dumps({"campaign": CAMPAIGN, "top_level_records": len(jobs), "fixed_target_lmh": str(TARGET)}))
+    else:
+        print(f"{CAMPAIGN}: {len(jobs)} records; fixed target {TARGET} LMH")
+    for j in jobs:
+        output = root / ("bo" if j["kind"] == "bo" else "jobs") / j["id"]
+        if j["kind"] != "bo":
+            output = output / "aNN"
+        fields = dict(j, output=str(output), resolved_settings=job_settings(j))
+        if detailed:
+            print(json.dumps(fields, ensure_ascii=False))
+        else:
+            print(j["id"], j["group"], j["kind"], j.get("geo", j.get("method", "host inventory")),
+                  j.get("velocity", j.get("seed", "")), j.get("mesh", ""), j.get("run", ""),
+                  j.get("factors", ""), j.get("source_id") or j.get("init_source") or "", output)
+
+
+def inspection_preview(path):
+    """Use only the historic identities shown in the operator's read-only inspection output."""
+    known = {}
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        tag, _, body = line.partition(" ")
+        if tag not in ("U020", "REFERENCE"):
+            continue
+        row = json.loads(body)
+        if tag == "U020":
+            from ro.campaign_geo_ids import family_for_geo_id
+
+            geo, mesh, run = row["geo"], row["mesh"], "u0p2_p6M"
+            family = family_for_geo_id(geo)
+        else:
+            family, geo, mesh, run = PureWindowsPath(row["leaf"]).parts[-4:]
+        identity = f"campaign_v3/runs/{family}/{geo}/{mesh}/{run}"
+        groups = [key for key, eligible in (
+            ("R1", run == "u0p2_p6M" and row["definition"] == "midplane"),
+            ("R2", run == "u0p2_p6M" and geo == "P_p100_h00"),
+            ("R3", family == "pillar"),
+        ) if eligible]
+        if groups:
+            known[identity] = dict(source_id=identity, memberships=groups, geo=geo, run=run, mesh=mesh,
+                                   identity_evidence="operator inspection output")
+    if len(known) > 46:
+        raise ValueError("More than 46 R1-R3 preview sources; resolve the host inventory explicitly.")
+    pending = [{"source_id": None, "memberships": ["R3 (host inventory)"],
+                "identity_evidence": "host inventory required"} for _ in range(46 - len(known))]
+    return [*known.values(), *pending, *r4_sources()]
+
+
+def preflight(root, source, *, reserve, free_target):
+    if sha256_file(REPO / "udfs" / UDF) != UDF_SHA:
+        raise Blocked(f"Unexpected production UDF hash: {UDF}")
+    if os.environ.get("RO_FLUENT_MPI", "intel").casefold() != "intel":
+        raise Blocked("Validation requires the original Intel MPI setting.")
+    job_queue.require_no_live_fluent("validation preflight")
+    verified = verify_bo_reference()
+    parent = next(p for p in (root, *root.parents) if p.is_dir())
+    free = shutil.disk_usage(parent).free / 1024**3
+    print(json.dumps({"root": str(root), "sources": str(source), "free_gib": free,
+                      "preferred_free_gib": free_target, "reserve_gib": reserve,
+                      "passes_production_disk_preflight": free >= free_target,
+                      "workspace_host": platform.node(), "git_head": read_git_head(REPO),
+                      "verified_bo_reference_functions": verified}))
+    from configs import run_config
+
+    names = [source / "campaign_v3/runs", source / "mfbo3d/geometries/pillar",
+             REPO / "templates" / run_config.template_case_file_name]
+    missing = [str(path) for path in names if not path.exists()]
+    if missing:
+        raise Blocked(f"Required input is missing: {missing}")
+    inventory = benchmark_inventory(source)
+    print(json.dumps(inventory_counts(inventory), indent=2))
+    if not inventory:
+        raise Blocked("Benchmark inventory is empty.")
+    for item in inventory:
+        if "R2" in item["memberships"]:
+            leaf = source / item["source_id"]
+            print("R2_EVIDENCE", json.dumps(r2_acceptance(leaf, read_object(leaf / "manifest.json"))))
+    print("BO_CAD_PREFLIGHT", json.dumps(bo_cad_preflight(source)))
+    return inventory
+
+
+def bo_cad_preflight(source):
+    from ro.geometry_registry import format_mfbo_pillar_geo_id
+    from ro.mfbo_3d import _valid_grid
+    from ro.mfbo_adapter import PillarDesign, _geometry_inputs_match
+
+    grid = _valid_grid(d_p_min_mm=.6, d_p_max_mm=1., d_h_min_mm=0., d_h_max_mm=.3,
+                       d_f_mm=.4, candidate_grid=17, m_min_mm=.006)
+    errors = []
+    for point in grid.values():
+        for count in (7, 3):
+            geo = format_mfbo_pillar_geo_id(point.d_p_mm, point.d_h_mm, .4, count)
+            directory = source / "mfbo3d/geometries/pillar" / geo
+            try:
+                meta = read_object(directory / f"{geo}_meta.json")
+                pmdb = directory / f"{geo}.pmdb"
+                if (not _geometry_inputs_match(meta.get("inputs"), geo, PillarDesign(point.d_p_mm, point.d_h_mm, .4))
+                        or not meta.get("pmdb_sha256") or not pmdb.is_file()
+                        or pmdb.resolve() != pmdb or sha256_file(pmdb) != meta["pmdb_sha256"]):
+                    errors.append(geo)
+            except (OSError, ValueError):
+                errors.append(geo)
+    return {"required": 2*len(grid), "verified": 2*len(grid)-len(errors), "missing_or_mismatched": errors}
+
+
+def process_identity(pid):
+    script = (
+        f"$p=Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' -ErrorAction Stop; "
+        "$os=Get-CimInstance Win32_OperatingSystem -ErrorAction Stop; "
+        "@{created_utc=$(if($p){$p.CreationDate.ToUniversalTime().ToString('o')}); "
+        "command=$p.CommandLine; boot_utc=$os.LastBootUpTime.ToUniversalTime().ToString('o')} | ConvertTo-Json -Compress"
+    )
+    command = subprocess.run(["powershell.exe", "-NoProfile", "-Command", script], timeout=30,
+                             check=True, text=True, errors="replace", capture_output=True)
+    return json.loads(command.stdout)
+
+
+@contextmanager
+def runner_lock(root, name):
+    """OS-held validation lock and host-wide exclusion compatible with the existing runner."""
+    import msvcrt
+
+    mutex = contained(root, root / "validation.lock")
+    owner = contained(root, root / "lock_owner.json")
+    host = host_lock_path().expanduser().resolve()
+    with mutex.open("a+b", buffering=0) as handle:
+        handle.seek(0)
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            raise Blocked(f"Validation lock is live: {owner}") from exc
+        try:
+            if host.exists():
+                before = read_object(owner)
+                # Only a recorded previous lease from this validation runner may be recovered.
+                pid = job_queue._read_lock_pid(host)
+                current = process_identity(pid)
+                if (before.get("pid") != pid or before.get("host") != platform.node()
+                        or before.get("host_lock") != str(host) or not before.get("created_utc")
+                        or not before.get("boot_utc") or not before.get("process_command")
+                        or current.get("created_utc") or job_queue.pid_is_alive(pid)):
+                    raise Blocked(f"Host lock belongs to another or live runner: {host}")
+                job_queue.require_no_live_fluent("stale validation lease")
+            host.parent.mkdir(parents=True, exist_ok=True)
+            job_queue._acquire_lock(host)
+            try:
+                identity = process_identity(os.getpid())
+                atomic_json(owner, dict(pid=os.getpid(), host=platform.node(), started_at=utc_now(),
+                                        host_lock=str(host), queue=name, command=sys.argv,
+                                        created_utc=identity.get("created_utc"), boot_utc=identity.get("boot_utc"),
+                                        process_command=identity.get("command")))
+                yield
+            finally:
+                job_queue._release_lock(host)
+        finally:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def read_results(root, state):
+    result = {}
+    for entry in state["jobs"].values():
+        if entry.get("result"):
+            path = contained(root, root / entry["result"])
+            result[entry["id"]] = read_object(path)
+    return result
+
+
+def verify_receipt(root, data):
+    for raw, digest in data.get("artifacts", {}).items():
+        path = contained(root, Path(raw))
+        if not path.is_file() or sha256_file(path) != digest:
+            raise Blocked(f"Completed validation output changed: {path}")
+    if data.get("pair_sha256") and not data.get("copied_final_cleanup"):
+        _, _, actual = source_pair(contained(root, Path(data["leaf"])))
+        if tuple(data["pair_sha256"]) != actual:
+            raise Blocked(f"Completed validation CFD identity changed: {data['leaf']}")
+
+
+def clean_verified_copy(root, result):
+    if not result.get("copied_final_cleanup"):
+        return
+    verify_receipt(root, result)
+    leaf = contained(root, Path(result["leaf"]))
+    geo, run = leaf.parts[-3], leaf.name
+    for ext, digest in zip(("cas", "dat"), result["pair_sha256"]):
+        path = contained(root, leaf / f"{geo}_{run}_final.{ext}.h5")
+        if path.is_file():
+            if sha256_file(path) != digest:
+                raise Blocked(f"Refusing to remove changed temporary copy: {path}")
+            path.unlink()
+
+
+def summarize(root, queue, state):
+    if not state.get("jobs"):
+        state = {"jobs": {j["id"]: {"id": j["id"], "status": "pending"} for j in queue["jobs"]}}
+    results = read_results(root, state)
+    inventory = queue["inventory"]
+    extracts = {}
+    for j in queue["jobs"]:
+        result = results.get(j["id"], {}).get("response")
+        if j["kind"] == "historical_extract" and result:
+            for key in [j["source_id"], *j.get("aliases", [])]:
+                extracts[key] = result
+    series = {name: history_series(inventory, extracts, name) for name in ("stored", "A", "B")}
+    analysis = {"thesis": thesis_check(series["stored"]), "q2": {}, "q3": {}, "q4": {}, "matched_r4": {}}
+    rows, numeric_q5 = [], []
+    historical = {row["source_id"]: row for row in inventory}
+    q1_matches = {}
+    q1_all = {}
+    r4_matches = {}
+    r4_originals = {}
+    for j in queue["jobs"]:
+        jid = j["id"]
+        r = results.get(jid, {})
+        definition = r.get("response", {})
+        status = state["jobs"][jid]
+        row = {"job_id": jid, "group": j["group"], "status": status["status"],
+               "attempt": status.get("attempt"), "geo": j.get("geo"), "mesh": j.get("mesh"),
+               "run": j.get("run"), "u_m_s": j.get("velocity"), "configured_inputs": j,
+               "reason": status.get("reason"), "result_path": status.get("result"),
+               **{k: v for k, v in definition.items() if k not in ("cp", "constraints")},
+               **{f"cp_{key}_excess": v for key, v in definition.get("cp", {}).items()}}
+        row["native_acceptance"] = r.get("native_acceptance", r.get("source_acceptance", r.get("acceptance", j.get("acceptance"))))
+        row["diagnostic_acceptance"] = r.get("diagnostic_gate", {}).get("convergence_quality")
+        row["constraints"] = definition.get("constraints")
+        row["mesh_sha256"] = r.get("mesh_sha256")
+        for key in ("solver_s", "extraction_s", "mesh_s", "cad_s", "standardized_total_s", "wall_time_s"):
+            row[key] = r.get(key)
+        rows.append(row)
+        if j["group"] == "Q1" and definition:
+            q1_all[jid] = definition
+            if jid in ("1", "2", "3"):
+                q1_matches[j["geo"]] = definition
+        if "R4" in j.get("memberships", []) and definition:
+            r4_matches[j["geo"]] = definition
+            if r.get("original_response"):
+                r4_originals[j["geo"]] = r["original_response"]
+        if j["group"] == "Q3" and definition:
+            reference = results.get("17", {}).get("response", {})
+            analysis["q3"][jid] = {
+                "velocity_m_s": j["velocity"], "initialization_source": j.get("init_source", j.get("source_id")),
+                "mode": j["kind"], "response": definition,
+                "cp_delta_from_020_travel": {k: difference(cp, reference.get("cp", {}).get(k))
+                                             for k, cp in definition["cp"].items()},
+                "source_or_new_acceptance": row["native_acceptance"],
+            }
+        if j["group"] == "Q5" and definition:
+            native_cp = r.get("native_cp_c_modulus")
+            row["native_cp_c_excess"] = None if native_cp is None else native_cp-1
+            numeric_q5.append({**row, "cp_c_excess": row["native_cp_c_excess"], "factors": j["factors"],
+                               "response_valid": definition.get("valid")})
+        if j["group"] == "Q2" and definition:
+            dp = definition["pressure_gradient_pa_per_m"]
+            comparison = {"target_pa_per_m": j["target_pa_per_m"], "achieved_pa_per_m": dp,
+                          "target_deviation": difference(dp, j["target_pa_per_m"]), "series": {}}
+            for name, cp_key in (("stored","a"),("A","a"),("B","b")):
+                ref = interpolate(series[name].get(j["geo"], []), dp)
+                direct = definition["cp"][cp_key]
+                comparison["series"][name] = {**ref, "direct_cp_excess": direct,
+                                               "error": difference(direct, ref["cp_excess"])}
+            analysis["q2"][jid] = comparison
+            row["interpolation"] = comparison
+        if j["group"] == "Q4" and definition:
+            previous = results.get(j.get("comparison_job"), {}).get("response")
+            if previous is None and j.get("comparison_source") in historical:
+                h = historical[j["comparison_source"]]
+                previous = {"pressure_gradient_pa_per_m": h["dp"], "installed_lmh": h["lmh"], "exposed_lmh": h.get("exposed_lmh"),
+                            "cp": {"a": h["cp"]-1 if h["definition"] == "cup_massavg" and h["cp"] is not None else None,
+                                   "b": None if h["midplane_cp"] is None else h["midplane_cp"]-1,
+                                   "c": h.get("cp_c_excess")}}
+            if previous:
+                analysis["q4"][jid] = {"cp": {k: difference(v, previous["cp"].get(k)) for k, v in definition["cp"].items()},
+                                       **{k: difference(definition[k], previous.get(k)) for k in
+                                          ("installed_lmh","exposed_lmh","pressure_gradient_pa_per_m")}}
+                row["mesh_refinement_comparison"] = analysis["q4"][jid]
+        if j["group"] == "Q6" and r.get("history"):
+            from ro.mfbo_3d import PillarPoint
+
+            history_file = contained(root, Path(r["history"]))
+            history = read_object(history_file).get("history", [])
+            for event in history:
+                point = PillarPoint(event["d_p_mm"], event["d_h_mm"])
+                token = evaluation_token(point, event["fidelity"])
+                path = contained(root, history_file.parent / "e" / token / "result.json")
+                evaluation = read_object(path)
+                v3_gate = evaluation.get("common_v3_diagnostic", {}).get("convergence_quality")
+                rows.append({"job_id": jid, "group": "Q6", "method": j["method"], "seed": j["seed"],
+                             "record_type": "bo_evaluation", "diagnostic_acceptance": v3_gate,
+                             "result_path": str(path), "leaf": evaluation.get("leaf"), **event})
+    for geo in q1_matches.keys() & r4_matches.keys():
+        analysis["matched_r4"][geo] = matched_comparison(q1_matches[geo], r4_matches[geo])
+        if geo in r4_originals:
+            old_cp_c = r4_originals[geo]["cp"]["c"]
+            analysis["matched_r4"][geo].update(
+                historical_original_cp_c_excess=old_cp_c,
+                reextracted_minus_original_hf_cp_c=difference(r4_matches[geo]["cp"]["c"], old_cp_c),
+                new_v3_cp_c_minus_original_hf_cp_c=difference(q1_matches[geo]["cp"]["c"], old_cp_c),
+                new_v3_cp_a_minus_original_hf_cp_c=difference(q1_matches[geo]["cp"]["a"], old_cp_c),
+            )
+    analysis["ranking"] = {"Q1": {k: ranking(q1_all, k) for k in "abc"},
+                           "matched_new": {k: ranking(q1_matches, k) for k in "abc"},
+                           "matched_reextracted_hf": {k: ranking(r4_matches, k) for k in "abc"},
+                           "matched_original_hf_native": ranking(r4_originals, "c")}
+    groups = {}
+    for j in queue["jobs"]:
+        if j["group"] == "Q5":
+            r = results.get(j["id"], {})
+            if r.get("mesh_sha256"):
+                groups.setdefault(j["mesh_group"], set()).add(r["mesh_sha256"])
+    analysis["q5"] = factorial(numeric_q5) if all(len(v) == 1 for v in groups.values()) else {
+        "complete": False, "reason": "paired_mesh_hash_mismatch"}
+    analysis["q5"]["mesh_sha256_by_ab"] = {k: sorted(v) for k, v in groups.items()}
+    hf = next((r for r in numeric_q5 if r["job_id"] == "25C"), None)
+    if hf:
+        analysis["q5"]["relative_to_fresh_hf"] = {
+            r["job_id"]: {field: difference(r.get(field), hf.get(field)) for field in
+                          ("installed_lmh", "cp_c_excess", "pressure_gradient_pa_per_m",
+                           "solver_s", "extraction_s", "standardized_total_s")}
+            for r in numeric_q5
+        }
+    fields = list(dict.fromkeys(k for row in rows for k in row))
+    csv_path = contained(root, root / "validation_summary.csv")
+    tmp = csv_path.with_name(csv_path.name + f".tmp_{uuid.uuid4().hex[:8]}")
+    with tmp.open("x", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows({k: json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v
+                          for k, v in row.items()} for row in rows)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(tmp, csv_path)
+    atomic_json(contained(root, root / "validation_comparisons.json"), analysis)
+
+
+def run_queue(root, source, queue, args, *, smoke=False):
+    state_name = f"{queue['jobs'][0]['id']}.state.json" if smoke else "validation.state.json"
+    state_file = contained(root, root / state_name)
+    key = queue["fingerprint"]
+    state = read_object(state_file) or {"fingerprint": key, "jobs": {
+        j["id"]: dict(id=j["id"], status="pending", attempts=[]) for j in queue["jobs"]}}
+    if state["fingerprint"] != key or set(state["jobs"]) != {j["id"] for j in queue["jobs"]}:
+        raise Blocked("Queue/state identity mismatch.")
+    expected_rev = queue.get("git_head")
+    if expected_rev and expected_rev != read_git_head(REPO):
+        raise Blocked("Workspace revision differs from the sealed queue.")
+    errors = False
+    with runner_lock(root, "smoke" if smoke else "production"):
+        if not smoke and not any(e["attempts"] for e in state["jobs"].values()):
+            disk_check(root, args.preferred_free_gib)
+        for j in queue["jobs"]:
+            entry = state["jobs"][j["id"]]
+            if (root / "STOP").is_file():
+                print("STOP file observed before next job.")
+                break
+            if entry["status"] in TERMINAL and not (
+                entry["status"] == "failed" and j["id"] in (args.new_attempt, args.retry_job)
+            ):
+                if entry.get("result"):
+                    try:
+                        verify_receipt(root, read_object(contained(root, root / entry["result"])))
+                    except (OSError, Blocked, Unavailable) as exc:
+                        entry.update(status="blocked", reason=str(exc))
+                        atomic_json(state_file, state)
+                        errors = True
+                if entry["status"] == "failed":
+                    errors = True
+                continue
+            old = entry["attempts"][-1] if entry["attempts"] else None
+            if entry["status"] == "blocked" and not args.resume:
+                errors = True
+                continue
+            if entry["status"] == "running":
+                entry["status"] = "interrupted"
+                atomic_json(state_file, state)
+                if not args.resume:
+                    raise Blocked("Interrupted queue. Use explicit --resume after host checks.")
+            if old and args.new_attempt == j["id"]:
+                previous = contained(root, root / old["directory"])
+                if j["kind"] == "solve" and any((previous / "d/runs").rglob("*_final.cas.h5")):
+                    raise Blocked("Prior solve has a final file. Use --resume --retry-job after review.")
+                old = None
+            if old is None:
+                name = f"a{len(entry['attempts'])+1:02d}"
+                directory = contained(root, root / ("smoke" if smoke else "jobs") / j["id"] / name)
+                directory.mkdir(parents=True, exist_ok=False)
+                old = {"attempt": name, "directory": directory.relative_to(root).as_posix(), "started_at": utc_now()}
+                entry["attempts"].append(old)
+            directory = contained(root, root / old["directory"])
+            result_path = contained(root, directory / "result.json")
+            entry.update(status="running", attempt=old["attempt"], reason=None)
+            atomic_json(state_file, state)
+            print(f"JOB {j['id']} {j['group']} {old['attempt']} {utc_now()}", flush=True)
+            try:
+                disk_check(root, args.reserve_gib)
+                if result_path.is_file():
+                    result = read_object(result_path)
+                    verify_receipt(root, result)
+                else:
+                    packages = {}
+                    for package in ("ansys-fluent-core", "ansys-geometry-core", "numpy"):
+                        try:
+                            packages[package] = version(package)
+                        except PackageNotFoundError:
+                            packages[package] = None
+                    atomic_json(directory / "attempt_manifest.json", {
+                        "campaign_id": CAMPAIGN, "job": j, "attempt": old["attempt"],
+                        "started_at": old["started_at"], "git_head": read_git_head(REPO),
+                        "udf_source_sha256": UDF_SHA, "python": sys.version, "packages": packages,
+                        "host": platform.node(), "platform": platform.platform(),
+                        "host_logical_cpu_count": os.cpu_count(), "settings": job_settings(j),
+                        "source_root": str(source), "output_root": str(directory),
+                    })
+                    worker = Worker(root, source, j, directory, args.reserve_gib, smoke=smoke,
+                                    retry_incomplete=args.new_attempt == j["id"])
+                    started = time.time()
+                    result = worker.run()
+                    result["wall_time_s"] = time.time() - started
+                    atomic_json(result_path, result)
+                clean_verified_copy(root, result)
+                entry.update(status="completed", result=result_path.relative_to(root).as_posix())
+            except DiskBlocked as exc:
+                entry.update(status="blocked", reason=str(exc))
+                print(f"BLOCKED {j['id']}: {exc}")
+                errors = True
+                break
+            except (Unavailable, Blocked, job_queue.QueueError) as exc:
+                entry.update(status="unavailable" if isinstance(exc, Unavailable) else "blocked", reason=str(exc))
+                if isinstance(exc, job_queue.QueueError):
+                    errors = True
+                    break
+                errors |= isinstance(exc, Blocked)
+                print(f"{entry['status']} {j['id']}: {exc}")
+            except (Exception, KeyboardInterrupt) as exc:
+                out_of_space = isinstance(exc, OSError) and (exc.errno == errno.ENOSPC or getattr(exc, "winerror", 0) == 112)
+                entry.update(status="interrupted" if isinstance(exc, KeyboardInterrupt) else
+                             "blocked" if out_of_space else "failed", reason=f"{type(exc).__name__}: {exc}")
+                with (directory / "errors.log").open("a", encoding="utf-8") as handle:
+                    handle.write(traceback.format_exc())
+                errors = True
+                if out_of_space or isinstance(exc, KeyboardInterrupt):
+                    break
+            finally:
+                old["last_status"] = entry["status"]
+                old["last_update_utc"] = utc_now()
+                atomic_json(state_file, state)
+                if not smoke:
+                    summarize(root, queue, state)
+    return 2 if errors else 0
+
+
+def queue_fingerprint(value):
+    import hashlib
+    return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def parser():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("command", choices=("plan","preflight","prepare","run","status","summarize","smoke"))
+    cli.add_argument("--root", default=DEFAULT_ROOT)
+    cli.add_argument("--sources", default=DEFAULT_SOURCE)
+    cli.add_argument("--detailed", action="store_true")
+    cli.add_argument("--inspection-log", type=Path, help="Optional operator output for the read-only WSL plan.")
+    cli.add_argument("--smoke-case", choices=("v3", "r4", "r2"), default="v3")
+    cli.add_argument("--preferred-free-gib", type=float, default=250)
+    cli.add_argument("--reserve-gib", type=float, default=30)
+    cli.add_argument("--resume", action="store_true")
+    retries = cli.add_mutually_exclusive_group()
+    retries.add_argument("--new-attempt", metavar="JOB_ID")
+    retries.add_argument("--retry-job", metavar="JOB_ID", help="Retry a failed job in its existing attempt.")
+    cli.add_argument("--confirm-production", action="store_true")
+    return cli
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    fidelity = read_object(FIDELITY)
+    if args.command == "plan":
+        sources = inspection_preview(args.inspection_log) if args.inspection_log else None
+        display_plan(plan(fidelity, sources), planned_root_text(), detailed=args.detailed)
+        return 0
+    root, source = host_only(args)
+    if (not math.isfinite(args.reserve_gib) or not math.isfinite(args.preferred_free_gib)
+            or not 0 <= args.reserve_gib < args.preferred_free_gib):
+        raise ValueError("Disk budgets must be finite, with 0 <= reserve < preferred.")
+    queue_path = contained(root, root / "validation.queue.json")
+    if args.command in {"preflight", "prepare"}:
+        inventory = preflight(root, source, reserve=args.reserve_gib, free_target=args.preferred_free_gib)
+        if args.command == "preflight":
+            if args.detailed:
+                display_plan(plan(fidelity, resolved_sources(source, inventory)), root, detailed=True)
+            return 0
+        if queue_path.exists():
+            raise Blocked(f"Refusing to overwrite existing queue: {queue_path}")
+        sources = resolved_sources(source, inventory)
+        jobs = plan(fidelity, sources)
+        queue = dict(schema_version=1, campaign_id=CAMPAIGN, created_at=utc_now(),
+                     git_head=read_git_head(REPO), source_root=str(source), inventory=inventory, jobs=jobs)
+        atomic_json(queue_path, dict(queue, fingerprint=queue_fingerprint(queue)))
+        display_plan(jobs, root, detailed=args.detailed)
+        return 0
+    if args.command == "smoke":
+        inventory = preflight(root, source, reserve=args.reserve_gib, free_target=args.preferred_free_gib)
+        root.mkdir(parents=True, exist_ok=True)
+        if args.smoke_case == "v3":
+            case = plan(fidelity)[0]
+        else:
+            flag = args.smoke_case.upper()
+            candidates = list(r4_sources()) if flag == "R4" else inventory
+            item = next(r for r in candidates if flag in r["memberships"])
+            case = {**item, "kind": "historical_extract", "group": "R"}
+        smoke_jobs = [{**case, "id": f"smoke-{args.smoke_case}"}]
+        return run_queue(root, source, {"jobs": smoke_jobs, "fingerprint": queue_fingerprint(smoke_jobs)},
+                         args, smoke=True)
+    queue = read_object(queue_path)
+    given = queue.pop("fingerprint", None)
+    if not given or queue_fingerprint(queue) != given or queue.get("source_root") != str(source):
+        raise Blocked("Missing queue, altered configuration or historical source root mismatch.")
+    queue["fingerprint"] = given
+    state = read_object(contained(root, root / "validation.state.json"))
+    if args.command == "status":
+        for j in queue["jobs"]:
+            record = state.get("jobs", {}).get(j["id"], {})
+            print(j["id"], j["group"], record.get("status", "pending"), record.get("attempt", ""),
+                  record.get("reason") or "", record.get("result") or "")
+        return 0
+    if args.command == "summarize":
+        with runner_lock(root, "summary"):
+            summarize(root, queue, state)
+        return 0
+    if not args.confirm_production:
+        raise Blocked("Production launch requires --confirm-production.")
+    selected = args.new_attempt or args.retry_job
+    if selected and (not args.resume or selected not in {job["id"] for job in queue["jobs"]}):
+        raise ValueError("An explicit retry requires --resume and an existing job id.")
+    return run_queue(root, source, queue, args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (Blocked, Unavailable, OSError, ValueError, job_queue.QueueError) as exc:
+        print(f"VALIDATION: {exc}", file=sys.stderr)
+        sys.exit(1)

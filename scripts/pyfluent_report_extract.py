@@ -658,6 +658,21 @@ if __name__ == "__main__":
     # every gate passed and the manifest was updated (ro.atomic_reports).
     final_report_path = paths["report_path"]
     report_path = staging_report_path(final_report_path)
+    validation_export = os.environ.get("RO_VALIDATION_MEMBRANE") == "1"
+    if validation_export:
+        from ro.validation_campaign import CAMPAIGN, contained, workspace
+        from ro.udf_constants import load_udf_membrane_constants_from_case
+
+        validation_root = next((p for p in Path(case_path).absolute().parents if p.name == CAMPAIGN), None)
+        if validation_root is None:
+            raise ValueError("Validation membrane export requires an isolated validation leaf.")
+        validation_root = workspace(validation_root)
+        for path in (case_path, final_case_file, final_data_file, final_report_path, report_path):
+            contained(validation_root, Path(path).absolute())
+        case_constants = load_udf_membrane_constants_from_case(case_path)
+        if (case_constants["b_perm"] != B_PERM_M_PER_S
+                or case_constants["c_inlet_ref"] != C_INLET_REF_MOL_PER_M3):
+            raise ValueError("Saved solution UDF constants differ from the validation CP extraction basis.")
 
     post_path.mkdir(parents=True, exist_ok=True)
     report_path.mkdir(parents=True, exist_ok=False)
@@ -1014,6 +1029,7 @@ def read_membrane_clip_faces(
     include_centroids=False,
     *,
     _allow_shadow_fallback=True,
+    validation_fields=False,
 ):
     """Per-face cm, Jw, and area on one x-range clip of the membrane walls.
 
@@ -1086,6 +1102,17 @@ def read_membrane_clip_faces(
             if field_name == FIELD_UDM_JW:
                 continue
             columns[field_name] = _read_scalar(field_name, False)
+        optional_columns = {}
+        if validation_fields:
+            from ro.udm_layout import FIELD_UDM_SALT_FLUX
+
+            for key, field, boundary_value in (
+                ("js", FIELD_UDM_SALT_FLUX, False), ("wall_shear_pa", "wall-shear", True)
+            ):
+                try:
+                    optional_columns[key] = _read_scalar(field, boundary_value)
+                except Exception as exc:
+                    print(f"{clip_name}: validation field {field} unavailable: {exc}")
         # udm-6 is the cell water flux on F_C0. An empty channel has no
         # spacer solid on the other side of the membrane, so the default
         # adjacent-cell read can come back non-positive while the flux is
@@ -1138,6 +1165,7 @@ def read_membrane_clip_faces(
                 face["z"] = centroids[index][2]
             for field_name in field_names:
                 face[_MEMBRANE_FACE_FIELD_KEYS[field_name]] = columns[field_name][index]
+            face.update({key: values[index] for key, values in optional_columns.items()})
             faces.append(face)
     finally:
         delete_iso_clip(solver, clip_name)
@@ -1158,6 +1186,7 @@ def read_membrane_clip_faces(
             extra_fields,
             include_centroids,
             _allow_shadow_fallback=False,
+            validation_fields=validation_fields,
         )
     except Exception as exc:
         print(
@@ -1185,6 +1214,7 @@ def collect_concentration_cp_faces(
     include_cells=True,
     include_y1=True,
     include_raw_concentration=False,
+    validation_fields=False,
 ):
     """Window clip of both walls, plus one clip per evaluation cell.
 
@@ -1221,6 +1251,8 @@ def collect_concentration_cp_faces(
         x_max_m,
         "pp_cpc_window",
         extra_fields=tuple(extra_fields),
+        include_centroids=validation_fields,
+        validation_fields=validation_fields,
     )
     return window_faces, cell_faces
 
@@ -2532,7 +2564,27 @@ if __name__ == "__main__":
             include_cells=report_profile != PROFILE_MFBO,
             include_y1=report_profile != PROFILE_MFBO,
             include_raw_concentration=report_profile != PROFILE_MFBO,
+            validation_fields=validation_export,
         )
+        if validation_export:
+            from ro.validation_membrane import export_window
+
+            export_window(
+                report_path, window_faces, boundaries=unit_cell_boundary_x_m,
+                cells=evaluation_cells, midplane=c_b_window_mol_per_m3,
+                cup=c_b_cup_window_mol_per_m3,
+                bulk_metadata={
+                    "boundary_cup_mol_m3": _mixing_cup_mol_by_boundary,
+                    "midplane_mol_m3_by_cell": c_b_by_cell_mol_per_m3,
+                    "midplane_area_m2_by_cell": midplane_area_by_cell_m2,
+                    "net_cup_report_by_cell": c_b_cupnet_rows,
+                    "boundary_salt_and_mass_flow": {
+                        k: [computed_values.get(bulk_cup.salt_flowrate_report_name(k)),
+                            computed_values.get(bulk_cup.massflowrate_report_name(k))]
+                        for k in range(n_unit_cells + 1)
+                    },
+                },
+            )
         concentration_cp_metrics = concentration_cp_report(
             window_faces,
             cell_faces,

@@ -5580,14 +5580,23 @@ if __name__ == "__main__":
         print(mixture_object.species.get_state())
 
         print("Mixture density state:")
-        print(mixture_object.density.get_state())
+        density_state = mixture_object.density.get_state()
+        print(density_state)
 
         print("Mixture viscosity state:")
-        print(mixture_object.viscosity.get_state())
+        viscosity_state = mixture_object.viscosity.get_state()
+        print(viscosity_state)
 
         print("Mixture mass diffusivity state:")
         diffusivity_state = mixture_object.mass_diffusivity.get_state()
         print(diffusivity_state)
+        if init_from is not None and "validation_material_states" in init_from:
+            target_states = {"density": density_state, "viscosity": viscosity_state,
+                             "mass diffusivity": diffusivity_state}
+            expected_states = init_from["validation_material_states"]
+            if json.dumps(target_states, sort_keys=True) != json.dumps(expected_states, sort_keys=True):
+                raise RuntimeError("VALIDATION_INIT_INCOMPATIBLE: target mixture states differ "
+                                   f"from the source solver readback: {target_states!r}")
         assert_fluent_mass_diffusivity_matches_config(
             diffusivity_state,
             mass_diffusivity,

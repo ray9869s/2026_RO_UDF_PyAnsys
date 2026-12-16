@@ -1026,6 +1026,7 @@ def run_optimization(
     *,
     pause: Callable[[float], None] | None = None,
     failure_aware: bool = False,
+    transactional_history: bool = False,
 ) -> dict[str, Any]:
     destination.mkdir(parents=True, exist_ok=True)
     dataset = Dataset()
@@ -1035,7 +1036,16 @@ def run_optimization(
         limit_hf_equivalent=config.budget_hf_equivalent,
         max_sequential=config.max_sequential,
     )
-    history = _load_history(destination, config, dataset, budget)
+    journal = destination / "validation_history.json" if transactional_history else None
+    checkpoint = _read_json_object(journal, "validation history") if journal and journal.is_file() else None
+    if journal is not None and checkpoint is None and (destination / "history.json").exists():
+        raise ValueError(f"Unjournaled history in validation search: {destination}")
+    history = _load_history(destination, config, dataset, budget, checkpoint=checkpoint)
+    if checkpoint and checkpoint.get("finished_sampling"):
+        return _write(destination, config, dataset, budget, history, stopped=False,
+                      stop_reason=checkpoint.get("summary", {}).get("stop_reason"),
+                      infrastructure_wall_s=checkpoint.get("summary", {}).get("infrastructure_wall_s", 0.0),
+                      failure_aware=failure_aware, journal=journal, finished_sampling=True)
     if _stopped(destination) and not history:
         return {
             "stopped": True,
@@ -1047,10 +1057,13 @@ def run_optimization(
     stopped = False
     stop_reason: str | None = None
     infrastructure: list[dict[str, Any]] = []
-    infrastructure_wall_s = 0.0
+    infrastructure_wall_s = (checkpoint or {}).get("summary", {}).get("infrastructure_wall_s", 0.0)
 
-    def absorb(outcome: PillarOutcome, *, sequential: bool) -> None:
+    def absorb(outcome: PillarOutcome, *, sequential: bool, final_recommendation=False) -> None:
         _absorb(config, dataset, budget, history, outcome, sequential=sequential)
+        if transactional_history:
+            history[-1]["evaluation_phase"] = ("final_recommendation" if final_recommendation
+                                               else "acquisition" if sequential else "initialization")
         _write(
             destination,
             config,
@@ -1060,9 +1073,11 @@ def run_optimization(
             stopped=False,
             stop_reason=None,
             infrastructure_wall_s=infrastructure_wall_s,
+            journal=journal,
+            finished_sampling=final_recommendation,
         )
 
-    def attempt(design: PillarPoint, fidelity: str, *, sequential: bool) -> bool:
+    def attempt(design: PillarPoint, fidelity: str, *, sequential: bool, final_recommendation=False) -> bool:
         nonlocal stopped, stop_reason, infrastructure_wall_s
         schedule = config.infrastructure_backoff_s
         index = 0
@@ -1094,7 +1109,7 @@ def run_optimization(
                 )
                 _write_infrastructure(destination, infrastructure, infrastructure_wall_s)
                 continue
-            absorb(outcome, sequential=sequential)
+            absorb(outcome, sequential=sequential, final_recommendation=final_recommendation)
             return True
 
     for design, fidelity in _initial_plan(config):
@@ -1144,7 +1159,7 @@ def run_optimization(
                     stop_reason = "stop_file"
                 else:
                     _require_evaluable(config, recommended, HF)
-                    if attempt(recommended, HF, sequential=True) and (
+                    if attempt(recommended, HF, sequential=True, final_recommendation=True) and (
                         config.budget_stop == BUDGET_STOP_CUMULATIVE
                         and _budget_reached(budget)
                     ):
@@ -1162,6 +1177,8 @@ def run_optimization(
         stop_reason=stop_reason,
         infrastructure_wall_s=infrastructure_wall_s,
         failure_aware=failure_aware,
+        journal=journal,
+        finished_sampling=not stopped and stop_reason != "infrastructure",
     )
     return summary
 
@@ -1806,6 +1823,8 @@ def _write(
     stop_reason: str | None = None,
     infrastructure_wall_s: float = 0.0,
     failure_aware: bool = False,
+    journal: Path | None = None,
+    finished_sampling: bool = False,
 ) -> dict[str, Any]:
     destination.mkdir(parents=True, exist_ok=True)
     summary = _summary(
@@ -1842,6 +1861,11 @@ def _write(
     }
     if config.note:
         payload["note"] = config.note
+    if journal is not None:
+        from ro.validation_campaign import atomic_json
+
+        atomic_json(journal, {"config": payload, "history": history, "summary": summary,
+                              "finished_sampling": finished_sampling})
     _write_json(destination / "config.json", payload)
     _write_json(destination / "history.json", history)
     _write_json(destination / "final_summary.json", summary)
@@ -1855,22 +1879,27 @@ def _load_history(
     config: Experiment3D,
     dataset: Dataset,
     budget: WallBudget,
+    *,
+    checkpoint: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     path = destination / "history.json"
     config_path = destination / "config.json"
-    if not path.is_file():
-        if config_path.is_file():
-            raise ValueError(f"Refusing to resume {destination}: config.json has no history.json.")
-        return []
-    if not config_path.is_file():
-        raise ValueError(f"Refusing to resume {destination}: history.json has no config.json.")
-    stored = _read_json_object(config_path, "stored config")
+    if checkpoint is None:
+        if not path.is_file():
+            if config_path.is_file():
+                raise ValueError(f"Refusing to resume {destination}: config.json has no history.json.")
+            return []
+        if not config_path.is_file():
+            raise ValueError(f"Refusing to resume {destination}: history.json has no config.json.")
+        stored = _read_json_object(config_path, "stored config")
+        history = json.loads(path.read_text(encoding="utf-8"))
+    else:
+        stored, history = checkpoint["config"], checkpoint["history"]
     stored_problem = stored.get("problem")
     if not isinstance(stored_problem, dict):
         raise ValueError(f"Refusing to resume {destination}: stored config has no problem.")
     _require_same_problem(stored_problem, config.problem)
     _require_same_stored_limits(stored, config)
-    history = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(history, list):
         raise ValueError(f"Refusing to resume {destination}: history.json is not a list.")
     for index, row in enumerate(history):
