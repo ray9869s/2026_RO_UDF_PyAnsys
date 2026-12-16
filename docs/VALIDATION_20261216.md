@@ -1,0 +1,135 @@
+# Post-thesis validation campaign
+
+The validation root is `C:/ro_data_mfbo/validation_20261216`. The historical v3, meshstudy and optimization roots are inputs. Source copies are ordinary verified copies. Hard links are used only for immutable CAD and mesh artifacts already inside the validation root. The runner retains the existing host-wide Fluent lock in addition to its Windows file lease.
+
+## Work order and output
+
+| Group | Job IDs | Execution |
+|---|---|---|
+| Q1 | 1–8 | Exact parametric CAD, standard v3 mesh, eight fresh solves at 0.20 m/s |
+| Q2 | 9–14 | Six fresh solves. Intended pressure is metadata. Achieved pressure and interpolation use `pressure_drop_spacer_per_m` |
+| Q3 | 15–19, 17A, 17B | Four fresh hybrid solves, two verified starting fields, travel Job 17 extraction only |
+| Q4 | 20–24 | Five fresh solves. Polyhedra maximum core length 0.020 mm |
+| Q5 | 25C, 26C, 25, 26, 27, 25B, 26B, 27B | Four independently built A/B meshes and eight fresh native solves. C pairs have the same mesh SHA-256 |
+| R | R01–R49 expected | Current inventory is resolved and deduplicated by actual case/data SHA-256. R4 three HF sources are included |
+| Q6 | 28–31 | HF-only seed 2, MFBO seed 2, HF-only seed 3, MFBO seed 3 |
+
+Source identity, original acceptance and diagnostic acceptance are separate. R2 includes the thesis label, current derived class and recomputed monitor evidence when available. The final gate remains independent of feasibility. A successful diagnostic extraction does not upgrade a source gate. The CP modulus comes from the report worker and the validation tables express CP excess as modulus minus one.
+
+Q5 uses HF-like levels coded `-1` and LF-like levels coded `+1`. A includes the evaluation window. Native extraction and acceptance precede validation diagnostics. Each C pair charges the same measured CAD and mesh cost in its standardized standalone total. Driver elapsed time and diagnostic extraction are separate. Contrasts are descriptive for one unreplicated geometry. The comparison uses jointly feasible designs ranked by installed-area flux.
+
+The fixed historical target is `24.3895015837008 LMH`. The BO baseline is `eb5e8cba5a0f47f786409362a26487692735a0a7`. The schema pins `0.54` acquisition cost ratio, `1723.0332789999884 s` reference HF time, the original expected-cost stopping policy and nominal 11 h budget. The four search directories keep separate histories and native evaluations. Reopening an already recorded evaluation in the same interrupted search uses its committed receipt. The native algorithm is unchanged. The validation journal and initialization reporting are additive.
+
+| Path relative to validation root | Contents |
+|---|---|
+| `validation.queue.json` | Sealed plan, revision, benchmark inventory and resolved historical source hashes |
+| `validation.state.json` | Status, attempt directory, reason and result receipt per job |
+| `validation.lock`, `lock_owner.json`, `STOP` | OS lease, process and boot identity, optional operator stop marker |
+| `models/v3`, `models/q5` | Isolated CAD, meshes and generation records |
+| `jobs/<id>/aNN` | Phase history, attempt log, settings, artifacts, original source evidence, publication receipt |
+| `jobs/<id>/aNN/d/runs/…/post/reports` | Worker reports, source and timing sidecars, validation membrane NPZ and JSON |
+| `bo/<id>` | Resolved experiment, native optimizer history, atomic validation journal, incumbent history and individual fresh evaluation receipts |
+| `validation_summary.csv`, `validation_comparisons.json` | Atomic consolidated results, rankings, interpolation discrepancies, matched HF/v3 comparisons and factorial contrasts |
+
+The face NPZ stores the sampled evaluation-window clip in report order. Face IDs are local row indices and sides are assigned by centroid z. Optional salt flux and shear stay unavailable when Fluent cannot supply that scalar. The metadata stores source-scale bulk inputs, plane integrals, cell assignments and per-cell shear aggregates. Historical originals stay present when verified temporary R final pairs are dropped.
+
+## WSL verification and deployment preparation
+
+Run in the approved WSL checkout. The third command prints all 87 planned records. The optional Stage 0 inspection log resolves identities actually printed in that log. Windows preparation resolves the remaining R sources.
+
+```bash
+git --no-optional-locks status --short --branch
+scripts/run_full_pytest.sh
+.venv/bin/python -B scripts/mfbo/validation_20261216.py plan --detailed
+```
+
+Publish the tested commit from WSL as part of the approved deployment. On the idle Windows host, fetch that revision and check it out explicitly. Check the tracked and untracked status before switching. Keep a dirty Windows checkout intact and resolve it separately. The existing Ansys runtime and `.venv` are used.
+
+```bash
+cd /c/PyFluent
+git --no-optional-locks status --short --branch
+git fetch origin feat/export-mfbo-leaves
+git log -1 --oneline origin/feat/export-mfbo-leaves
+# Compare the displayed revision with the approved WSL commit, then run:
+if [ -z "$(git --no-optional-locks status --porcelain)" ]; then
+  git switch --detach origin/feat/export-mfbo-leaves
+fi
+git rev-parse HEAD
+source .venv/Scripts/activate
+export PYTHONUTF8=1 PYTHONIOENCODING=utf-8 PYFLUENT_PROJECT_ROOT='C:/pyfluent'
+unset PYFLUENT_RUN_CONFIG PYFLUENT_SKIP_VALIDATION RO_PROCESS_SCAN
+```
+
+## Windows read-only capacity and preflight
+
+Run when the host is idle. The hash-duplicate option can read many large files. Reported sizes are logical file sizes and the content duplicate totals are reported separately from the directory totals.
+
+```bash
+python -B scripts/host/validation_storage.py --root C:/ro_data_mfbo --hash-duplicates
+python -B scripts/mfbo/validation_20261216.py preflight
+PYTHONDONTWRITEBYTECODE=1 python -m pytest -q -p no:cacheprovider
+```
+
+The full-queue default is 250 GiB available when starting production and a separate 30 GiB runtime reserve. The current measured 159.5 GiB falls below the default. Stage allowances are additional to the reserve. After reviewing smoke outputs, `--preferred-free-gib` and `--reserve-gib` can be supplied explicitly. The default root is on C; a separately approved absolute destination named `validation_20261216` on another local drive is supported with `--root`.
+
+## Operator-run smoke and queue registration
+
+The following commands are for Stage 2 approval. They launch Windows applications for the smoke only. The v3 smoke writes its own run, expects residual iterations 1–20, two retained checkpoints at 10 and 20, and positive window flux. The historical HF smoke measures isolated extraction and verifies the A/B/C face export. The R2 smoke is a diagnostic check and may report specific pressure, flux or UDM data unavailable.
+
+```bash
+python -B scripts/mfbo/validation_20261216.py smoke --smoke-case v3
+python -B scripts/mfbo/validation_20261216.py smoke --smoke-case r4
+python -B scripts/mfbo/validation_20261216.py smoke --smoke-case r2
+python -B scripts/mfbo/validation_20261216.py prepare --detailed
+python -B scripts/mfbo/validation_20261216.py status
+```
+
+The live R roster is resolved by `prepare`, even if the counts differ from Stage 0. Queue preparation hashes the pairs, verifies R4 exact grid metadata and emits any unavailable sources as individual records. One process runs at a time. Keep the Windows Git Bash console open for Discovery. Avoid redirecting the entire production console through a pipe.
+
+## Production launch, monitoring and recovery
+
+Only after the smoke results and disk capacity are approved, start production in the host console.
+
+```bash
+python -B scripts/mfbo/validation_20261216.py run --confirm-production
+```
+
+In another console, view state or the current attempt log. The Python commands use the configured Windows Python.
+
+```bash
+python -B scripts/mfbo/validation_20261216.py status
+python -B - <<'PY'
+import json
+from collections import deque
+from pathlib import Path
+root = Path("C:/ro_data_mfbo/validation_20261216")
+state = json.loads((root / "validation.state.json").read_text(encoding="utf-8"))
+for job in state["jobs"].values():
+    if job["status"] == "running":
+        directory = root / job["attempts"][-1]["directory"]
+        print(job["id"], directory)
+        log = directory / "attempt.log"
+        if log.is_file():
+            with log.open(encoding="utf-8", errors="replace") as stream:
+                print("".join(deque(stream, maxlen=20)))
+for job in state["jobs"].values():
+    if job["status"] in {"failed", "blocked", "unavailable", "interrupted"}:
+        print(job["id"], job["status"], job.get("reason"))
+PY
+```
+
+Check current processes and the process and boot identity in `lock_owner.json` before recovery. The Windows validation lease releases automatically when its owning process exits. Recovery of the host-wide lock is allowed only for a recorded validation owner whose PID is no longer live. A live or ambiguous lock is refused. Existing campaign queue locks are independent.
+
+```bash
+powershell.exe -NoProfile -Command 'Get-CimInstance Win32_OperatingSystem | Select-Object LastBootUpTime; Get-CimInstance Win32_Process | Where-Object { $_.Name -match "python|fluent|fl2510|cortex|discovery|spaceclaim" } | Select-Object Name,ProcessId,CreationDate,CommandLine | Format-List'
+python -B scripts/mfbo/validation_20261216.py status
+python -B scripts/mfbo/validation_20261216.py run --confirm-production --resume
+```
+
+An interrupted v3 run with a valid checkpoint can resume its iterations. A verified final can resume extraction. A validation BO evaluation with a terminal receipt is replayed into the same search journal without rerunning CFD or charging twice. If an incomplete HF fallback, ambiguous native final, or missing timing prevents safe recovery, that job stays blocked. Inspect `phases.json`, `errors.log`, the native manifest and worker logs before retrying. Use `--resume --retry-job JOB_ID` to reuse the existing attempt after a terminal failure or `--resume --new-attempt JOB_ID` to start a separate attempt after review. The runner refuses a new v3/factorial solve when the prior attempt has a final. Interruption without a trustworthy final in an isolated BO evaluation can be repeated only with the explicit search job ID. Earlier attempts remain separate.
+
+When the runner is idle, regenerate only validation tables using:
+
+```bash
+python -B scripts/mfbo/validation_20261216.py summarize
+```
