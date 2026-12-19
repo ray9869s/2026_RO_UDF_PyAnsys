@@ -37,6 +37,24 @@ The face NPZ stores the sampled evaluation-window clip in report order. Face IDs
 
 Only after the original production queue has finished and the host is idle, use a separately approved recovery checkout. Leave the original checkout, blocked attempts, queue, state and receipts in place. Supply the existing Windows dependencies and a hash-verified copy of the original `templates/template_RO_setup.cas.h5` in the recovery checkout. Point `PYFLUENT_PROJECT_ROOT` and the import path at that checkout.
 
+Use a full Git clone of `fix/validation-init-udf` and check out the approved commit by SHA. A ZIP archive or a depth-one checkout can lack the historical solver revision required by `version_evidence()`. If the separate recovery clone is shallow, run `git fetch --unshallow origin` there after deployment approval. Leave the production checkout untouched.
+
+Before recovery preflight, set `APPROVED_RECOVERY_SHA` to the approved full commit ID. Run this read-only check from the root of the separate recovery checkout in Windows Git Bash. Stop on any failure. Both initialization sources record the same historical commit.
+
+```bash
+(
+  set -euo pipefail
+  source_sha=8cdc3b701beebe9bd5f0c2dccc72484987e643a9
+  head_sha=$(git rev-parse --verify HEAD)
+  test "$head_sha" = "${APPROVED_RECOVERY_SHA:?Set the approved recovery SHA first}"
+  test "$(git rev-parse --is-shallow-repository)" = false
+  git cat-file -e "$source_sha^{commit}"
+  git --no-optional-locks diff --exit-code --name-only "$source_sha" -- \
+    configs/run_config.py configs/batch_config.py src/ro/solver_common.py udfs/260822_RO_UDF.c
+  printf 'RECOVERY_HISTORY_OK head=%s source=%s\n' "$head_sha" "$source_sha"
+)
+```
+
 `--init-recovery` selects only 17A and 17B and defaults to `C:/ro_data_mfbo/validation_20261216_init_recovery`. The read-only preflight checks the original CAD parity, mesh SHA-256 and settings, source case/data binding, source velocity and UDF bytes, and source material logs. `prepare` seals the two verified source pair hashes into a separate queue. Inspect the free-space outcome before approving a launch.
 
 ```bash
