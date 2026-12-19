@@ -157,6 +157,7 @@ from ro.paths import (
     templates_dir,
     udfs_dir,
 )
+from ro.udf_patch import patch_case_udf, replace_define_int, replace_define_real
 from ro.udm_layout import (
     parse_ro_analytic_cwall_from_case,
     parse_ro_analytic_cwall_from_udf_path,
@@ -1213,62 +1214,6 @@ def assert_fluent_mass_diffusivity_matches_config(
     return actual
 
 
-def replace_define_real(text, macro_name, new_value):
-    """Replace a real/float #define value in a C source string.
-
-    Matches one decimal or scientific literal after `#define NAME`.
-    Raises if the macro is missing or appears more than once.
-    """
-    formatted = format(float(new_value), ".10g")
-    pattern = (
-        rf"(^\s*#define\s+{re.escape(macro_name)}\s+)"
-        rf"([-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?)"
-        rf"(.*$)"
-    )
-    replacement = rf"\g<1>{formatted}\g<3>"
-
-    found = list(re.finditer(pattern, text, flags=re.MULTILINE))
-    if len(found) != 1:
-        raise ValueError(
-            f'Could not find exactly one real macro definition for "{macro_name}".'
-        )
-
-    new_text, count = re.subn(
-        pattern,
-        replacement,
-        text,
-        count=1,
-        flags=re.MULTILINE,
-    )
-    if count != 1:
-        raise ValueError(
-            f'Could not find exactly one real macro definition for "{macro_name}".'
-        )
-
-    return new_text
-
-
-def replace_define_int(text, macro_name, new_value):
-    """Replace an integer #define value in a C source string."""
-    pattern = rf"(^\s*#define\s+{re.escape(macro_name)}\s+)([-+]?\d+)(.*$)"
-    replacement = rf"\g<1>{int(new_value)}\g<3>"
-
-    new_text, count = re.subn(
-        pattern,
-        replacement,
-        text,
-        count=1,
-        flags=re.MULTILINE,
-    )
-
-    if count != 1:
-        raise ValueError(
-            f'Could not find exactly one integer macro definition for "{macro_name}".'
-        )
-
-    return new_text
-
-
 def replace_define_string(text, macro_name, new_value):
     """Replace a string #define value in a C source string."""
     escaped_value = str(new_value).replace('\\', '\\\\').replace('"', '\"')
@@ -1509,28 +1454,29 @@ def copy_and_patch_udf_to_case_folder(
     if not os.path.isfile(destination_path):
         raise FileNotFoundError(f"UDF copy failed: {destination_path}")
 
-    with open(destination_path, "r", encoding="utf-8", errors="ignore") as file:
-        udf_text = file.read()
-
-    udf_text = replace_define_int(
-        udf_text,
-        "SALT_YI_INDEX",
-        salt_yi_index_value,
-    )
-    udf_text = replace_define_real(
-        udf_text,
-        "U_TARGET",
-        u_target_value,
-    )
-
-    with open(destination_path, "w", encoding="utf-8", newline="\n") as file:
-        file.write(udf_text)
+    destination = Path(destination_path)
+    destination.write_bytes(patch_case_udf(
+        destination.read_bytes(), salt_yi_index_value, u_target_value,
+    ))
 
     print(f"Patched SALT_YI_INDEX = {salt_yi_index_value}")
     print(f"Patched U_TARGET = {u_target_value}")
     print(f"Case-specific UDF ready: {destination_path}")
 
     return destination_path
+
+
+def verify_validation_init_udf(evidence, *, udf_path, salt_yi_index, velocity):
+    """Check the generated target source before allowing Fluent to compile it."""
+    if (salt_yi_index != evidence["salt_yi_index"] or velocity != evidence["target_velocity_m_s"]
+            or sha256_file(udf_path) != evidence["target_case_sha256"]):
+        raise RuntimeError("VALIDATION_INIT_INCOMPATIBLE: target UDF, NaCl index or inlet velocity differs")
+    print(f"VALIDATION_INIT_UDF_VERIFIED: SALT_YI_INDEX={salt_yi_index}, U_TARGET={velocity:.10g}")
+
+
+def require_fresh_validation_monitors(paths):
+    if first_fluent_report_file_iteration(paths) is not None:
+        raise RuntimeError("VALIDATION_INIT_INCOMPATIBLE: target already has QoI monitor history")
 
 
 def list_named_object_names(named_object, object_label=""):
@@ -5803,6 +5749,12 @@ if __name__ == "__main__":
             salt_yi_index_value=salt_yi_index,
             u_target_value=inlet_velocity,
         )
+        validation_init_udf = (init_from or {}).get("validation_udf")
+        if validation_init_udf is not None:
+            verify_validation_init_udf(
+                validation_init_udf, udf_path=udf_case_path,
+                salt_yi_index=salt_yi_index, velocity=inlet_velocity,
+            )
 
         solver.tui.define.user_defined.compiled_functions(
             "compile",
@@ -6013,6 +5965,14 @@ if __name__ == "__main__":
             solver.settings.file.read_data(
                 file_name=as_fluent_path(staged_init_data_file)
             )
+            if validation_init_udf is not None:
+                try:
+                    require_inlet_profile_hooks(setup, inlet_zone_names, inlet_profile_function_name)
+                except MembraneSourceOffError as exc:
+                    raise RuntimeError(
+                        f"VALIDATION_INIT_INCOMPATIBLE: target inlet after read_data: {exc}"
+                    ) from exc
+                print("VALIDATION_INIT_INLET_VERIFIED: target UDF profile remains attached after read_data.")
             # Delete the residual history and reset the iteration counter to
             # unity, so N_ITER (the UDF ramp) and the stop window start again.
             solution.monitor.residual.reset()
@@ -6111,6 +6071,8 @@ if __name__ == "__main__":
         dp_report_file_path = os.path.join(
             case_path, pressure_drop_spacer_report_file_name
         )
+        if validation_init_udf is not None:
+            require_fresh_validation_monitors((lmh_report_file_path, dp_report_file_path))
         if enable_solve_time_qoi_reports and enable_lmh_udm_avg_report_file:
             ensure_lmh_udm_avg_report_file(
                 solution=solution,

@@ -58,3 +58,16 @@ def test_copy_and_patch_does_not_modify_master(tmp_path):
     assert patched != source
     assert "#define U_TARGET                  0.3" in patched
     assert "#define SALT_YI_INDEX   0" in patched
+
+
+def test_validation_initialization_refuses_existing_qoi_history(tmp_path):
+    solver_code = load_solver_code("validation_init_monitor_history")
+    lmh = tmp_path / "lmh_udm_avg.out"
+    dp = tmp_path / "pressure_drop_spacer.out"
+    lmh.write_text('("Iteration" "lmh")\n', encoding="utf-8")
+    solver_code.require_fresh_validation_monitors((lmh, dp))
+    existing = '("Iteration" "pressure")\n1200 10000\n'
+    dp.write_text(existing, encoding="utf-8")
+    with pytest.raises(RuntimeError, match="already has QoI monitor history"):
+        solver_code.require_fresh_validation_monitors((lmh, dp))
+    assert dp.read_text(encoding="utf-8") == existing

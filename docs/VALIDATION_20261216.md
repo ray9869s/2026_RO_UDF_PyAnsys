@@ -33,6 +33,23 @@ The fixed historical target is `24.3895015837008 LMH`. The BO baseline is `eb5e8
 
 The face NPZ stores the sampled evaluation-window clip in report order. Face IDs are local row indices and sides are assigned by centroid z. Optional salt flux and shear stay unavailable when Fluent cannot supply that scalar. The metadata stores source-scale bulk inputs, plane integrals, cell assignments and per-cell shear aggregates. Historical originals stay present when verified temporary R final pairs are dropped.
 
+## Isolated 17A/17B recovery
+
+Only after the original production queue has finished and the host is idle, use a separately approved recovery checkout. Leave the original checkout, blocked attempts, queue, state and receipts in place. Supply the existing Windows dependencies and a hash-verified copy of the original `templates/template_RO_setup.cas.h5` in the recovery checkout. Point `PYFLUENT_PROJECT_ROOT` and the import path at that checkout.
+
+`--init-recovery` selects only 17A and 17B and defaults to `C:/ro_data_mfbo/validation_20261216_init_recovery`. The read-only preflight checks the original CAD parity, mesh SHA-256 and settings, source case/data binding, source velocity and UDF bytes, and source material logs. `prepare` seals the two verified source pair hashes into a separate queue. Inspect the free-space outcome before approving a launch.
+
+```bash
+python -B scripts/mfbo/validation_20261216.py plan --init-recovery --detailed
+python -B scripts/mfbo/validation_20261216.py preflight --init-recovery --detailed
+# After recovery execution is approved:
+python -B scripts/mfbo/validation_20261216.py prepare --init-recovery --detailed
+python -B scripts/mfbo/validation_20261216.py run --init-recovery --confirm-production
+python -B scripts/mfbo/validation_20261216.py status --init-recovery
+```
+
+Both jobs start from the standard v3 mesh and the original 6 MPa setup. The solver builds the target case from the template, verifies the NaCl index and the patched 0.20 m/s UDF before compilation, and reads only staged source data at 0.15 or 0.25 m/s. The compiled velocity probe, inlet hook after data load and first residual row are checked before accepting the result. Each attempt records source, master and target UDF hashes in `initialization.json`. Review the material readback, inlet and iteration evidence, native gate, CP-A/B/C, and face exports in the recovery root. The reporting velocity is the parabolic UDF's `U_TARGET`. The derived mean velocity is recorded separately.
+
 ## WSL verification and deployment preparation
 
 Run in the approved WSL checkout. The third command prints all 87 planned records. The optional Stage 0 inspection log resolves identities actually printed in that log. Windows preparation resolves the remaining R sources.

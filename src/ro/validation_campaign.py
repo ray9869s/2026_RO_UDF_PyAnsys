@@ -20,6 +20,7 @@ from ro.report_binding import report_binding_status
 from ro.solver_common import make_base_case_name, sha256_file
 
 CAMPAIGN = "validation_20261216"
+INIT_RECOVERY_CAMPAIGN = "validation_20261216_init_recovery"
 STANDARD = "max035_min006_cpg5_bl4_peel2_y1h020_bms034"
 FINE = STANDARD.removesuffix("034") + "020"
 HF_MESH = "max085_min006_cpg5_bl12s4_peel2"
@@ -32,6 +33,7 @@ BO_REFERENCE = "eb5e8cba5a0f47f786409362a26487692735a0a7"
 TRAVEL_HEAD = "8cdc3b701beebe9bd5f0c2dccc72484987e643a9"
 UDF = "260822_RO_UDF.c"
 UDF_SHA = "a744d829a08b5ea4778979d72a8d50df7f3cd65bf779ced231a9042779b6dffe"
+INIT_SOURCE_VELOCITIES = {"17A": 0.15, "17B": 0.25}
 CUP_020 = {"D1225_a30", "D2450_a30", "D2450_a45", "S_a144_l1733", "S_a193_l1733"}
 AR250 = {"D1225_a30", "S_a072_l1733", "S_a144_l1733", "S_a193_l1733"}
 PILLAR_DESIGNS = (
@@ -96,16 +98,23 @@ def atomic_json(path, payload):
     os.replace(temporary, path)
 
 
-def workspace(path):
+def workspace(path, *, campaign=CAMPAIGN):
     requested = Path(path).expanduser()
     resolved = requested.resolve()
-    if not requested.is_absolute() or requested.name != CAMPAIGN or resolved != requested:
-        raise ValueError(f"Use an absolute, canonical, unlinked {CAMPAIGN} directory: {path}")
+    if not requested.is_absolute() or requested.name != campaign or resolved != requested:
+        raise ValueError(f"Use an absolute, canonical, unlinked {campaign} directory: {path}")
     if {"ro_data", "campaign_v3", "mfbo3d", "meshstudy", "campaign_reextract_v2"}.intersection(
         part.casefold() for part in resolved.parts
     ):
         raise ValueError(f"Validation root overlaps historical data: {resolved}")
+    if campaign == INIT_RECOVERY_CAMPAIGN and any(p.name.casefold() == CAMPAIGN for p in resolved.parents):
+        raise ValueError(f"Initialization recovery root overlaps the production campaign: {resolved}")
     return resolved
+
+
+def initialization_source_id(job_id):
+    run = make_base_case_name(INIT_SOURCE_VELOCITIES[job_id], PRESSURE)
+    return f"campaign_v3/runs/diamond/D2450_a45/{STANDARD}/{run}"
 
 
 def contained(root, path):
@@ -345,7 +354,7 @@ def plan(fidelity, sources=None):
         if i == 17:
             jobs[-1].update(kind="travel_reference", source_id=source + "/" + BASE)
         elif i in ("17A", "17B"):
-            jobs[-1]["init_source"] = source + ("/u0p15_p6M" if i == "17A" else "/u0p25_p6M")
+            jobs[-1]["init_source"] = initialization_source_id(i)
     for earlier in (1, 2):
         ref = jobs[earlier - 1]
         solve(19 + earlier, "Q4", ref["family"], ref["geo"], ref["velocity"], mesh=FINE,

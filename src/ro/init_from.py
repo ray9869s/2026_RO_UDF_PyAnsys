@@ -156,7 +156,7 @@ def require_counter_restarted(bounds):
     if bounds is None:
         raise InitFromError("init_from: no residual rows; cannot confirm the counter restarted.")
     first = int(bounds[0])
-    if first > 1:
+    if first != 1:
         raise InitFromError(
             f"init_from: the first residual row is iteration {first}, not 1; the "
             "iteration counter (and the UDF ramp) did not restart. Refusing the final."

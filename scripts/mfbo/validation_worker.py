@@ -29,12 +29,13 @@ from ro.mfbo_fidelity import extraction_cli_args, parse_fidelity_level, run_id_f
 from ro.paths import geometry_dir, mesh_dir, run_dir, using_data_root
 from ro.report_binding import report_binding_status
 from ro.solve_checkpoint import latest_checkpoint
-from ro.solver_common import sha256_file
+from ro.solver_common import make_base_case_name, sha256_file
+from ro.udf_patch import patch_case_udf
 from ro.validation_analysis import bo_report, response
 from ro.validation_campaign import (
-    BASE, BO_REFERENCE, FINE, HF_SECONDS, PRESSURE, STANDARD, TRAVEL_HEAD, UDF, UDF_SHA,
+    BASE, BO_REFERENCE, FINE, HF_SECONDS, INIT_SOURCE_VELOCITIES, PRESSURE, STANDARD, TRAVEL_HEAD, UDF, UDF_SHA,
     Blocked, DiskBlocked, Unavailable, acceptance, atomic_json, contained,
-    historical_path, number, r2_acceptance, read_object, read_wide, source_pair,
+    historical_path, initialization_source_id, number, r2_acceptance, read_object, read_wide, source_pair,
 )
 
 REPO = Path(__file__).resolve().parents[2]
@@ -99,6 +100,24 @@ def version_evidence(head):
     if result.stdout.strip():
         raise Blocked(f"Source physics/solver revision differs in: {result.stdout.strip()}")
     return list(paths_to_compare)
+
+
+def initialization_udf_evidence(master, source_udf, *, source_velocity, target_velocity):
+    """Compare the entire case-local file to the solver's authorized patch."""
+    raw = master.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != UDF_SHA:
+        raise Blocked(f"Initialization master UDF SHA-256 differs: {master}")
+    if not source_udf.is_file() or source_udf.resolve() != source_udf:
+        raise Blocked(f"Initialization source UDF is missing or linked: {source_udf}")
+    salt_yi_index = 0  # NaCl in the verified 260822 model.
+    observed = source_udf.read_bytes()
+    expected = patch_case_udf(raw, salt_yi_index, source_velocity)
+    if observed != expected:
+        raise Blocked(f"Initialization source UDF bytes differ from the expected case patch: {source_udf}")
+    target = patch_case_udf(raw, salt_yi_index, target_velocity)
+    return {"master_sha256": UDF_SHA, "source_case_sha256": hashlib.sha256(observed).hexdigest(),
+            "target_case_sha256": hashlib.sha256(target).hexdigest(), "salt_yi_index": salt_yi_index,
+            "source_velocity_m_s": source_velocity, "target_velocity_m_s": target_velocity}
 
 
 def source_material_states(leaf):
@@ -426,6 +445,78 @@ class Worker:
                 "udf": {"name": m.get("udf_version"), "case_sha256": sha256_file(leaf / UDF)},
                 "solver_s": m.get("solver_wall_time_s"), "extraction_s": m.get("extraction_wall_time_s")}
 
+    def initialization_evidence(self, mesh_sha256, settings):
+        j = self.job
+        expected_velocity = INIT_SOURCE_VELOCITIES.get(j["id"])
+        if (expected_velocity is None or j["init_source"] != initialization_source_id(j["id"])
+                or (j["family"], j["geo"], j["mesh"], j["run"], number(j["velocity"]), j["pressure_pa"])
+                != ("diamond", "D2450_a45", STANDARD, BASE, 0.2, PRESSURE)):
+            raise Blocked(f"Unexpected initialization source or target identity for {j['id']}")
+        source = self.source(j["init_source"])
+        manifest, _, hashes = source_pair(source)
+        if j.get("init_source_hashes") is not None and tuple(j["init_source_hashes"]) != hashes:
+            raise Blocked(f"Initialization final hashes differ from the sealed queue: {source}")
+        source_run = make_base_case_name(expected_velocity, PRESSURE)
+        source_velocity = manifest.get("u_target_ms")
+        if (source.name != source_run or manifest.get("run_id") != source_run
+                or source_velocity != expected_velocity):
+            raise Blocked(f"Initialization source velocity or run ID differs: {source}")
+        if not mesh_sha256 or manifest.get("mesh_sha256") != mesh_sha256:
+            raise Blocked(f"Initialization mesh SHA-256 differs: {source}")
+        keys = ("max_iterations", "residual_target", "viscous_model", "operating_pressure")
+        recorded = manifest.get("solver_settings", {})
+        if (manifest.get("convergence_quality") != "PASS"
+                or manifest.get("stop_reason") in (None, "", "RUNNING")
+                or manifest.get("p_gauge_pa") != PRESSURE
+                or manifest.get("analytic_cwall") != 1 or manifest.get("udf_version") != UDF
+                or any(recorded.get(k) != settings.get(k, template(k)) for k in keys)):
+            raise Blocked(f"Initialization source acceptance, operating point or solver settings differ: {source}")
+        target_velocity = settings.get("inlet_velocity_value")
+        if (target_velocity != 0.2 or settings.get("outlet_gauge_pressure") != PRESSURE
+                or settings.get("udf_source_file_name", template("udf_source_file_name")) != UDF
+                or settings.get("target_species_name", template("target_species_name")) != "nacl"
+                or settings.get("use_inlet_velocity_profile") is not True):
+            raise Blocked("Initialization target requires the original 0.20 m/s NaCl UDF inlet profile.")
+        udf = initialization_udf_evidence(REPO / "udfs" / UDF, source / UDF,
+                                          source_velocity=source_velocity, target_velocity=target_velocity)
+        files = version_evidence(manifest.get("git_head"))
+        material, log = source_material_states(source)
+        return {"source_id": j["init_source"], "source_manifest": manifest, "source_sha256": list(hashes),
+                "udf_compatibility": udf, "compared_source_files": files,
+                "source_material_states": material, "source_material_log": log}
+
+    def inspect_initialization(self):
+        """Read-only preflight against the original mesh, CAD, and source solution."""
+        j = self.job
+        family, geo, mesh = (j[k] for k in ("family", "geo", "mesh"))
+        directory = self.source(f"campaign_v3/meshes/{family}/{geo}/{mesh}")
+        file = self.source(f"campaign_v3/meshes/{family}/{geo}/{mesh}/{geo}_{mesh}.msh.h5")
+        manifest = read_object(directory / "manifest.json")
+        digest = sha256_file(file)
+        if (manifest.get("mesh_sha256") != digest or manifest.get("geo_id") != geo
+                or manifest.get("mesh_id") != mesh):
+            raise Blocked(f"Initialization benchmark mesh manifest or file differs: {file}")
+        cad_root = self.source("geometries_pmdb")
+        cad = mesh_study_case.require_converted_pmdb(cad_root, family, geo)
+        mesh_study_case.require_passed_parity(cad_root, geo)
+        mesh_settings, settings, *_ = self.v3_templates(j)
+        mesh_study_case.require_reusable_mesh(directory, mesh_settings, cad, sha256_file(cad))
+        return {"mesh_sha256": digest, **self.initialization_evidence(digest, settings)}
+
+    def verify_initialized_target(self, leaf, mesh_sha256):
+        evidence = read_object(self.safe(self.attempt / "initialization.json"))
+        manifest = read_object(leaf / "manifest.json")
+        udfs = evidence.get("udf_compatibility", {})
+        init = manifest.get("init_from", {})
+        hashes = [init.get("final_case_sha256"), init.get("final_data_sha256")]
+        if (evidence.get("source_id") != self.job["init_source"] or evidence.get("target_run") != str(leaf)
+                or init.get("run_id") != Path(self.job["init_source"]).name
+                or hashes != evidence.get("source_sha256") or manifest.get("mesh_sha256") != mesh_sha256
+                or manifest.get("u_target_ms") != 0.2 or manifest.get("p_gauge_pa") != PRESSURE
+                or manifest.get("udf_version") != UDF or sha256_file(leaf / UDF) != udfs.get("target_case_sha256")
+                or [manifest.get("final_case_sha256"), manifest.get("final_data_sha256")] == hashes):
+            raise Blocked(f"Target does not match the verified fresh initialization: {leaf}")
+
     def solve_v3(self):
         j = self.job
         leaf, mesh, settings, retries, settle = self.v3_model()
@@ -451,26 +542,19 @@ class Worker:
         else:
             already_solved = False
             if j.get("init_source"):
-                source = self.source(j["init_source"])
-                source_m, _, _ = source_pair(source)
-                if source_m.get("mesh_sha256") != mesh.get("mesh_sha256"):
-                    raise Blocked(f"Initialization mesh SHA-256 differs: {source}")
-                check_keys = {"max_iterations", "residual_target", "viscous_model", "operating_pressure"}
-                recorded = source_m.get("solver_settings", {})
-                if (source_m.get("convergence_quality") != "PASS" or source_m.get("p_gauge_pa") != PRESSURE
-                        or source_m.get("udf_version") != UDF or not (source / UDF).is_file()
-                        or sha256_file(source / UDF) != UDF_SHA
-                        or any(recorded.get(k) != settings.get(k, template(k)) for k in check_keys)):
-                    raise Blocked(f"Initialization source UDF, operating point or solver settings differ: {source}")
-                evidence = version_evidence(source_m.get("git_head"))
-                material, material_log = source_material_states(source)
-                copied, info = self.phase("copy_initialization", lambda: self.clone_solution(j["init_source"]))
+                evidence = self.initialization_evidence(mesh["mesh_sha256"], settings)
+                udf = evidence["udf_compatibility"]
+                copied, info = self.phase("copy_initialization", lambda: self.clone_solution(
+                    j["init_source"], expected=evidence["source_sha256"]))
+                if (info["source_manifest"] != evidence["source_manifest"]
+                        or sha256_file(copied / UDF) != udf["source_case_sha256"]):
+                    raise Blocked(f"Staged initialization source changed during copy: {copied}")
                 settings["init_from"] = resolve_init_from_leaf(
                     copied, data_root=self.data, family=j["family"], geo_id=j["geo"], mesh_id=j["mesh"],
                     case_id=j["run"], mesh_sha256=mesh["mesh_sha256"])
-                settings["init_from"]["validation_material_states"] = material
-                atomic_json(self.attempt / "initialization.json", {**info, "compared_source_files": evidence,
-                           "source_material_states": material, "source_material_log": material_log,
+                settings["init_from"].update(validation_material_states=evidence["source_material_states"],
+                                             validation_udf=udf)
+                atomic_json(self.attempt / "initialization.json", {**info, **evidence,
                            "target_velocity": j["velocity"], "target_run": str(leaf)})
         if not already_solved:
             def solve():
@@ -481,12 +565,17 @@ class Worker:
                     for log in leaf.glob("*__solver_attempt*.log"):
                         with log.open(encoding="utf-8", errors="replace") as stream:
                             if any("VALIDATION_INIT_INCOMPATIBLE" in line for line in stream):
-                                raise Blocked(f"Initialization material mismatch: {log}")
+                                raise Blocked(f"Initialization compatibility failed: {log}")
                 self.check(result, "solve")
             self.phase("solve", solve, extra_gib=21 if j["mesh"] == FINE else 8)
+        if j.get("init_source"):
+            self.verify_initialized_target(leaf, mesh["mesh_sha256"])
         if not (report_binding_status(leaf) == "bound" and (leaf / "post/reports/validation_membrane.npz").is_file()):
             self.phase("extract", lambda: self.extract(leaf), extra_gib=3)
         output = self.diagnostic_result(leaf)
+        if j.get("init_source"):
+            for path in (self.attempt / "initialization.json", leaf / UDF):
+                output["artifacts"][str(self.safe(path))] = sha256_file(path)
         if not number(output["iterations"]) or output["iterations"] <= 0:
             raise Blocked(f"No fresh solver iterations were recorded: {leaf}")
         if self.smoke:

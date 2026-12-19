@@ -1,6 +1,7 @@
 """Synthetic data and read-only config checks for the post-thesis campaign."""
 
 from dataclasses import replace
+from hashlib import sha256
 import json
 import math
 from pathlib import Path
@@ -12,11 +13,13 @@ import pytest
 from ro import mfbo_3d as bo
 from ro.validation_analysis import bo_report, factorial, interpolate, response, thesis_check
 from ro.validation_campaign import (
-    BASE, CAMPAIGN, FINE, HF_SECONDS, STANDARD, TARGET, Unavailable, acceptance,
+    BASE, CAMPAIGN, FINE, HF_SECONDS, INIT_RECOVERY_CAMPAIGN, PRESSURE, STANDARD, TARGET,
+    TRAVEL_HEAD, UDF, UDF_SHA, Blocked, Unavailable, acceptance,
     contained, original_grid_input, plan, read_object, resolved_sources, source_pair, stored_cp, workspace,
 )
 from ro.validation_membrane import export_window
 from ro.solver_common import sha256_file
+from ro.udf_patch import patch_case_udf
 
 REPO = Path(__file__).resolve().parents[1]
 FIDELITIES = read_object(REPO / "configs/mfbo_fidelity_table.3d_v1.json")
@@ -192,6 +195,63 @@ def test_wsl_plan_exercises_real_cli_without_writing(tmp_path, monkeypatch):
     assert not list(tmp_path.iterdir())
 
 
+def test_init_recovery_has_a_separate_two_job_plan(tmp_path, monkeypatch, capsys):
+    monkeypatch.syspath_prepend(str(REPO / "scripts"))
+    from mfbo.validation_20261216 import main
+
+    assert main(["plan", "--init-recovery", "--detailed"]) == 0
+    header, first, second = map(json.loads, capsys.readouterr().out.splitlines())
+    assert header["campaign"] == INIT_RECOVERY_CAMPAIGN
+    assert header["top_level_records"] == 2
+    assert [j["id"] for j in (first, second)] == ["17A", "17B"]
+    assert all(INIT_RECOVERY_CAMPAIGN in j["output"] and j["mesh"] == STANDARD
+               and j["velocity"] == "0.200" and j["pressure_pa"] == PRESSURE for j in (first, second))
+    assert all(j["init_source"].endswith("/" + run)
+               for j, run in zip((first, second), ("u0p15_p6M", "u0p25_p6M")))
+    active = tmp_path / CAMPAIGN
+    with pytest.raises(ValueError):
+        workspace(active, campaign=INIT_RECOVERY_CAMPAIGN)
+    with pytest.raises(ValueError, match="production campaign"):
+        workspace(active / INIT_RECOVERY_CAMPAIGN, campaign=INIT_RECOVERY_CAMPAIGN)
+    assert workspace(tmp_path / INIT_RECOVERY_CAMPAIGN, campaign=INIT_RECOVERY_CAMPAIGN) == (
+        tmp_path / INIT_RECOVERY_CAMPAIGN)
+
+
+def test_init_recovery_prepare_and_summary_do_not_touch_production(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO / "scripts"))
+    from contextlib import nullcontext
+    from mfbo import validation_20261216 as cli
+
+    active = tmp_path / CAMPAIGN
+    active.mkdir()
+    protected = active / "validation.queue.json"
+    protected.write_bytes(b"original sealed queue")
+    recovery = tmp_path / INIT_RECOVERY_CAMPAIGN
+    monkeypatch.setattr(cli, "host_only", lambda args: (recovery, tmp_path))
+    monkeypatch.setattr(cli, "runner_lock", lambda *args: nullcontext())
+
+    def synthetic_preflight(root, source, jobs, **kwargs):
+        for j in jobs:
+            j["init_source_hashes"] = [j["id"] + "-cas", j["id"] + "-dat"]
+
+    monkeypatch.setattr(cli, "preflight_initialization_recovery", synthetic_preflight)
+    assert cli.main(["preflight", "--init-recovery"]) == 0
+    assert not recovery.exists()
+    assert cli.main(["prepare", "--init-recovery"]) == 0
+    sealed = read_object(recovery / "validation.queue.json")
+    assert sealed["campaign_id"] == INIT_RECOVERY_CAMPAIGN
+    assert [j["init_source_hashes"] for j in sealed["jobs"]] == [
+        ["17A-cas", "17A-dat"], ["17B-cas", "17B-dat"],
+    ]
+    with pytest.raises(Blocked, match="altered configuration"):
+        cli.main(["status"])
+    assert cli.main(["summarize", "--init-recovery"]) == 0
+    assert (recovery / "validation_summary.csv").is_file()
+    assert read_object(recovery / "validation_comparisons.json")
+    assert protected.read_bytes() == b"original sealed queue"
+    assert list(active.iterdir()) == [protected]
+
+
 def test_transactional_history_restores_without_repeating_evaluation(tmp_path):
     source = json.loads((REPO / "configs/mfbo_3d_experiment.v2.json").read_text())
     source.update(reference_hf_wall_s=HF_SECONDS)
@@ -286,3 +346,157 @@ def test_initialization_materials_require_source_attempt_readback(tmp_path, monk
     observed, source = source_material_states(tmp_path)
     assert observed["density"]["value"] == 998.2
     assert source["sha256"] == sha256_file(log)
+
+
+INIT_HASHES = {
+    "17A": (0.15, "4b8798b7f4bce740a4615b54c5c05222c58325d6f86a8c5a11ac3983720d707d"),
+    "17B": (0.25, "7e60347d3a05d85f80e176b38f71fd7d13f94032161cc089ab81caae07f47f48"),
+}
+
+
+@pytest.fixture(params=INIT_HASHES)
+def initialization_source(request, tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO / "scripts"))
+    from mfbo.validation_worker import Worker
+
+    job = next(j for j in plan(FIDELITIES) if j["id"] == request.param)
+    velocity, udf_hash = INIT_HASHES[job["id"]]
+    root = tmp_path / INIT_RECOVERY_CAMPAIGN
+    worker = Worker(root, tmp_path, job, root / "jobs" / job["id"] / "a01", 30)
+    _, settings, *_ = worker.v3_templates(job)
+    leaf = tmp_path / job["init_source"]
+    leaf.mkdir(parents=True)
+    manifest = dict(family=job["family"], geo_id=job["geo"], mesh_id=STANDARD, run_id=leaf.name,
+                    mesh_sha256="test-mesh", convergence_quality="PASS", stop_reason="qoi_converged",
+                    iterations_run=1200, u_target_ms=velocity, p_gauge_pa=PRESSURE,
+                    udf_version=UDF, analytic_cwall=1, git_head=TRAVEL_HEAD,
+                    solver_settings=dict(max_iterations=2000, residual_target=1e-7,
+                                         viscous_model="laminar", operating_pressure=101325))
+    for ext, field in (("cas", "final_case_sha256"), ("dat", "final_data_sha256")):
+        file = leaf / f"{job['geo']}_{leaf.name}_final.{ext}.h5"
+        file.write_bytes(ext.encode())
+        manifest[field] = sha256_file(file)
+    (leaf / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    log = leaf / "solver_attempt1.log"
+    log.write_text("Mixture density state:\n{'value': 998.2}\n"
+                   "Mixture viscosity state:\n{'value': 0.000893}\n"
+                   "Mixture mass diffusivity state:\n{'value': 2e-09}\n", encoding="utf-8")
+    (leaf / "solver_retry_record.json").write_text(json.dumps({"attempt_logs": [str(log)]}), encoding="utf-8")
+    master = (REPO / "udfs" / UDF).read_bytes()
+    assert sha256(master).hexdigest() == UDF_SHA
+    # Historical fixture uses an independent, single-literal change to the tracked master.
+    historical = master.replace(b"#define U_TARGET                  0.2",
+                                f"#define U_TARGET                  {velocity}".encode())
+    assert sha256(historical).hexdigest() == udf_hash
+    assert patch_case_udf(master, 0, velocity) == historical
+    (leaf / UDF).write_bytes(historical)
+    return worker, leaf, settings, manifest, historical
+
+
+def test_initialization_accepts_exact_historical_udf(initialization_source):
+    worker, leaf, settings, _, historical = initialization_source
+    evidence = worker.initialization_evidence("test-mesh", settings)
+    velocity, udf_hash = INIT_HASHES[worker.job["id"]]
+    assert evidence["udf_compatibility"] == {
+        "master_sha256": UDF_SHA, "source_case_sha256": udf_hash, "target_case_sha256": UDF_SHA,
+        "salt_yi_index": 0, "source_velocity_m_s": velocity, "target_velocity_m_s": 0.2,
+    }
+    assert (leaf / UDF).read_bytes() == historical
+    assert not worker.root.exists()
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    (b"2.50e-12", b"3.50e-12"),   # water permeability
+    (b"2.50e-8", b"3.50e-8"),     # salt permeability
+    (b"4958.0", b"4960.0"),      # osmotic coefficient
+    (b"SALT_YI_INDEX   0", b"SALT_YI_INDEX   1"),
+    (b"U_TARGET                  ", b"U_TARGET "),
+    (b"U_TARGET                  0.", b"U_TARGET                  1."),
+    (b"\n", b"\r\n"),
+])
+def test_initialization_rejects_changed_source_bytes(initialization_source, old, new):
+    worker, leaf, settings, _, historical = initialization_source
+    changed = historical.replace(old, new, 1)
+    assert changed != historical
+    (leaf / UDF).write_bytes(changed)
+    with pytest.raises(Blocked, match="source UDF bytes differ"):
+        worker.initialization_evidence("test-mesh", settings)
+
+
+def test_initialization_rejects_wrong_master(initialization_source, tmp_path):
+    from mfbo.validation_worker import initialization_udf_evidence
+
+    worker, leaf, _, _, historical = initialization_source
+    master = tmp_path / UDF
+    master.write_bytes(historical)
+    with pytest.raises(Blocked, match="master UDF SHA-256 differs"):
+        initialization_udf_evidence(master, leaf / UDF, source_velocity=INIT_HASHES[worker.job["id"]][0],
+                                    target_velocity=0.2)
+
+
+@pytest.mark.parametrize(("field", "value", "reason"), [
+    ("u_target_ms", 0.2, "source velocity"),
+    ("mesh_sha256", "different-mesh", "mesh SHA-256"),
+    ("solver_settings", {"max_iterations": 600}, "solver settings"),
+    ("analytic_cwall", 0, "solver settings"),
+])
+def test_initialization_rejects_incompatible_manifest(initialization_source, field, value, reason):
+    worker, leaf, settings, manifest, _ = initialization_source
+    manifest[field] = value
+    (leaf / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(Blocked, match=reason):
+        worker.initialization_evidence("test-mesh", settings)
+
+
+def test_initialization_rejects_swapped_source_run(initialization_source):
+    worker, _, settings, _, _ = initialization_source
+    other = "17A" if worker.job["id"] == "17B" else "17B"
+    worker.job["init_source"] = next(j["init_source"] for j in plan(FIDELITIES) if j["id"] == other)
+    with pytest.raises(Blocked, match="source or target identity"):
+        worker.initialization_evidence("test-mesh", settings)
+
+
+def test_initialized_target_rejects_historical_pair_or_udf(initialization_source):
+    worker, source, settings, _, historical = initialization_source
+    evidence = worker.initialization_evidence("test-mesh", settings)
+    leaf = worker.data / "target"
+    leaf.mkdir(parents=True)
+    (worker.attempt / "initialization.json").write_text(
+        json.dumps({**evidence, "target_run": str(leaf)}), encoding="utf-8")
+    source_hashes = evidence["source_sha256"]
+    target = dict(mesh_sha256="test-mesh", u_target_ms=0.2, p_gauge_pa=PRESSURE, udf_version=UDF,
+                  final_case_sha256="new_case", final_data_sha256="new_data",
+                  init_from=dict(run_id=source.name, final_case_sha256=source_hashes[0],
+                                 final_data_sha256=source_hashes[1]))
+    manifest_file = leaf / "manifest.json"
+    manifest_file.write_text(json.dumps(target), encoding="utf-8")
+    target_udf = leaf / UDF
+    target_udf.write_bytes((REPO / "udfs" / UDF).read_bytes())
+    worker.verify_initialized_target(leaf, "test-mesh")
+    target_udf.write_bytes(historical)
+    with pytest.raises(Blocked, match="verified fresh initialization"):
+        worker.verify_initialized_target(leaf, "test-mesh")
+    target_udf.write_bytes((REPO / "udfs" / UDF).read_bytes())
+    target.update(zip(("final_case_sha256", "final_data_sha256"), source_hashes))
+    manifest_file.write_text(json.dumps(target), encoding="utf-8")
+    with pytest.raises(Blocked, match="verified fresh initialization"):
+        worker.verify_initialized_target(leaf, "test-mesh")
+
+
+def test_target_udf_is_patched_for_target_and_checked_before_compile(initialization_source, tmp_path):
+    from helpers import load_solver_code
+
+    worker, leaf, settings, _, historical = initialization_source
+    udf = worker.initialization_evidence("test-mesh", settings)["udf_compatibility"]
+    solver = load_solver_code("validation_init_target_udf")
+    target = tmp_path / "target_udf.c"
+    solver.copy_and_patch_udf_to_case_folder(REPO / "udfs" / UDF, target, 0, 0.2)
+    solver.verify_validation_init_udf(udf, udf_path=target, salt_yi_index=0, velocity=0.2)
+    with pytest.raises(RuntimeError, match="VALIDATION_INIT_INCOMPATIBLE"):
+        solver.verify_validation_init_udf(udf, udf_path=target, salt_yi_index=1, velocity=0.2)
+    with pytest.raises(RuntimeError, match="VALIDATION_INIT_INCOMPATIBLE"):
+        solver.verify_validation_init_udf(udf, udf_path=target, salt_yi_index=0, velocity=udf["source_velocity_m_s"])
+    target.write_bytes(historical)
+    with pytest.raises(RuntimeError, match="VALIDATION_INIT_INCOMPATIBLE"):
+        solver.verify_validation_init_udf(udf, udf_path=target, salt_yi_index=0, velocity=0.2)
+    assert (leaf / UDF).read_bytes() == historical

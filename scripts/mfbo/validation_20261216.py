@@ -37,12 +37,14 @@ from ro.validation_analysis import (
     bo_report, difference, factorial, history_series, interpolate, matched_comparison, ranking, thesis_check,
 )
 from ro.validation_campaign import (
-    CAMPAIGN, FINE, STANDARD, TARGET, UDF, UDF_SHA, Blocked, DiskBlocked, Unavailable, atomic_json,
+    CAMPAIGN, FINE, INIT_RECOVERY_CAMPAIGN, INIT_SOURCE_VELOCITIES, STANDARD, TARGET, UDF, UDF_SHA,
+    Blocked, DiskBlocked, Unavailable, atomic_json,
     benchmark_inventory, contained, inventory_counts, plan, planned_root_text,
     r2_acceptance, read_object, resolved_sources, r4_sources, source_pair, workspace,
 )
 
 DEFAULT_ROOT = "C:/ro_data_mfbo/validation_20261216"
+DEFAULT_INIT_RECOVERY_ROOT = f"C:/ro_data_mfbo/{INIT_RECOVERY_CAMPAIGN}"
 DEFAULT_SOURCE = "C:/ro_data_mfbo"
 FIDELITY = REPO / "configs/mfbo_fidelity_table.3d_v1.json"
 SUCCESS = {"completed", "skipped"}
@@ -59,7 +61,9 @@ def host_only(args):
     os.environ.pop("RO_PROCESS_SCAN", None)
     os.environ["PYFLUENT_PROJECT_ROOT"] = str(REPO)
     os.environ.pop("PYFLUENT_SKIP_VALIDATION", None)
-    root = workspace(args.root)
+    campaign = INIT_RECOVERY_CAMPAIGN if args.init_recovery else CAMPAIGN
+    default = DEFAULT_INIT_RECOVERY_ROOT if args.init_recovery else DEFAULT_ROOT
+    root = workspace(args.root or default, campaign=campaign)
     source = Path(args.sources)
     if not source.is_absolute() or source.resolve() != source:
         raise ValueError(f"Historical source root must be canonical: {source}")
@@ -94,11 +98,11 @@ def job_settings(job):
             "window": "pillar_family_active_5_to_7" if job.get("dimensions") else "geometry_evaluation_window_table"}
 
 
-def display_plan(jobs, root, *, detailed):
+def display_plan(jobs, root, *, detailed, campaign=CAMPAIGN):
     if detailed:
-        print(json.dumps({"campaign": CAMPAIGN, "top_level_records": len(jobs), "fixed_target_lmh": str(TARGET)}))
+        print(json.dumps({"campaign": campaign, "top_level_records": len(jobs), "fixed_target_lmh": str(TARGET)}))
     else:
-        print(f"{CAMPAIGN}: {len(jobs)} records; fixed target {TARGET} LMH")
+        print(f"{campaign}: {len(jobs)} records; fixed target {TARGET} LMH")
     for j in jobs:
         output = root / ("bo" if j["kind"] == "bo" else "jobs") / j["id"]
         if j["kind"] != "bo":
@@ -174,6 +178,29 @@ def preflight(root, source, *, reserve, free_target):
             print("R2_EVIDENCE", json.dumps(r2_acceptance(leaf, read_object(leaf / "manifest.json"))))
     print("BO_CAD_PREFLIGHT", json.dumps(bo_cad_preflight(source)))
     return inventory
+
+
+def initialization_recovery_plan(fidelity):
+    return [j for j in plan(fidelity) if j["id"] in INIT_SOURCE_VELOCITIES]
+
+
+def preflight_initialization_recovery(root, source, jobs, *, reserve, free_target):
+    from configs import run_config
+
+    if os.environ.get("RO_FLUENT_MPI", "intel").casefold() != "intel":
+        raise Blocked("Validation requires the original Intel MPI setting.")
+    if not (REPO / "templates" / run_config.template_case_file_name).is_file():
+        raise Blocked("Missing original Fluent template case.")
+    job_queue.require_no_live_fluent("initialization recovery preflight")
+    parent = next(p for p in (root, *root.parents) if p.is_dir())
+    free = shutil.disk_usage(parent).free / 1024**3
+    print(json.dumps({"root": str(root), "free_gib": free, "preferred_free_gib": free_target,
+                      "reserve_gib": reserve, "passes_production_disk_preflight": free >= free_target}))
+    for job in jobs:
+        attempt = root / "jobs" / job["id"] / "a01"
+        report = Worker(root, source, job, attempt, reserve).inspect_initialization()
+        job["init_source_hashes"] = report["source_sha256"]
+        print("INIT_PREFLIGHT", json.dumps({"id": job["id"], **report}, ensure_ascii=False))
 
 
 def bo_cad_preflight(source):
@@ -501,7 +528,7 @@ def run_queue(root, source, queue, args, *, smoke=False):
                         except PackageNotFoundError:
                             packages[package] = None
                     atomic_json(directory / "attempt_manifest.json", {
-                        "campaign_id": CAMPAIGN, "job": j, "attempt": old["attempt"],
+                        "campaign_id": queue.get("campaign_id", CAMPAIGN), "job": j, "attempt": old["attempt"],
                         "started_at": old["started_at"], "git_head": read_git_head(REPO),
                         "udf_source_sha256": UDF_SHA, "python": sys.version, "packages": packages,
                         "host": platform.node(), "platform": platform.platform(),
@@ -554,7 +581,8 @@ def queue_fingerprint(value):
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("command", choices=("plan","preflight","prepare","run","status","summarize","smoke"))
-    cli.add_argument("--root", default=DEFAULT_ROOT)
+    cli.add_argument("--root")
+    cli.add_argument("--init-recovery", action="store_true", help="Use a separate queue containing only 17A/17B.")
     cli.add_argument("--sources", default=DEFAULT_SOURCE)
     cli.add_argument("--detailed", action="store_true")
     cli.add_argument("--inspection-log", type=Path, help="Optional operator output for the read-only WSL plan.")
@@ -572,9 +600,14 @@ def parser():
 def main(argv=None):
     args = parser().parse_args(argv)
     fidelity = read_object(FIDELITY)
+    campaign = INIT_RECOVERY_CAMPAIGN if args.init_recovery else CAMPAIGN
     if args.command == "plan":
-        sources = inspection_preview(args.inspection_log) if args.inspection_log else None
-        display_plan(plan(fidelity, sources), planned_root_text(), detailed=args.detailed)
+        if args.init_recovery:
+            display_plan(initialization_recovery_plan(fidelity),
+                         planned_root_text().with_name(campaign), detailed=args.detailed, campaign=campaign)
+        else:
+            sources = inspection_preview(args.inspection_log) if args.inspection_log else None
+            display_plan(plan(fidelity, sources), planned_root_text(), detailed=args.detailed)
         return 0
     root, source = host_only(args)
     if (not math.isfinite(args.reserve_gib) or not math.isfinite(args.preferred_free_gib)
@@ -582,21 +615,28 @@ def main(argv=None):
         raise ValueError("Disk budgets must be finite, with 0 <= reserve < preferred.")
     queue_path = contained(root, root / "validation.queue.json")
     if args.command in {"preflight", "prepare"}:
-        inventory = preflight(root, source, reserve=args.reserve_gib, free_target=args.preferred_free_gib)
+        if args.init_recovery:
+            jobs = initialization_recovery_plan(fidelity)
+            preflight_initialization_recovery(root, source, jobs, reserve=args.reserve_gib,
+                                              free_target=args.preferred_free_gib)
+            inventory = []
+        else:
+            inventory = preflight(root, source, reserve=args.reserve_gib, free_target=args.preferred_free_gib)
+            jobs = plan(fidelity, resolved_sources(source, inventory)) if args.detailed or args.command == "prepare" else []
         if args.command == "preflight":
             if args.detailed:
-                display_plan(plan(fidelity, resolved_sources(source, inventory)), root, detailed=True)
+                display_plan(jobs, root, detailed=True, campaign=campaign)
             return 0
         if queue_path.exists():
             raise Blocked(f"Refusing to overwrite existing queue: {queue_path}")
-        sources = resolved_sources(source, inventory)
-        jobs = plan(fidelity, sources)
-        queue = dict(schema_version=1, campaign_id=CAMPAIGN, created_at=utc_now(),
+        queue = dict(schema_version=1, campaign_id=campaign, created_at=utc_now(),
                      git_head=read_git_head(REPO), source_root=str(source), inventory=inventory, jobs=jobs)
         atomic_json(queue_path, dict(queue, fingerprint=queue_fingerprint(queue)))
-        display_plan(jobs, root, detailed=args.detailed)
+        display_plan(jobs, root, detailed=args.detailed, campaign=campaign)
         return 0
     if args.command == "smoke":
+        if args.init_recovery:
+            raise ValueError("The two-job initialization recovery uses preflight, prepare and run.")
         inventory = preflight(root, source, reserve=args.reserve_gib, free_target=args.preferred_free_gib)
         root.mkdir(parents=True, exist_ok=True)
         if args.smoke_case == "v3":
@@ -611,8 +651,11 @@ def main(argv=None):
                          args, smoke=True)
     queue = read_object(queue_path)
     given = queue.pop("fingerprint", None)
-    if not given or queue_fingerprint(queue) != given or queue.get("source_root") != str(source):
+    if (not given or queue_fingerprint(queue) != given or queue.get("source_root") != str(source)
+            or queue.get("campaign_id") != campaign):
         raise Blocked("Missing queue, altered configuration or historical source root mismatch.")
+    if args.init_recovery and [j["id"] for j in queue["jobs"]] != list(INIT_SOURCE_VELOCITIES):
+        raise Blocked("Unexpected roster in the initialization recovery queue.")
     queue["fingerprint"] = given
     state = read_object(contained(root, root / "validation.state.json"))
     if args.command == "status":

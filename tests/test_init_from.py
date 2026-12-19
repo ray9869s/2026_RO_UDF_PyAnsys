@@ -110,6 +110,8 @@ def test_counter_must_restart():
     assert require_counter_restarted((1, 2000)) == 1
     with pytest.raises(InitFromError, match="did not restart"):
         require_counter_restarted((2001, 4000))
+    with pytest.raises(InitFromError, match="did not restart"):
+        require_counter_restarted((0, 1999))
     with pytest.raises(InitFromError, match="no residual rows"):
         require_counter_restarted(None)
 
