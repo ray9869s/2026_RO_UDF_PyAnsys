@@ -15,6 +15,8 @@ from pathlib import Path
 
 from mfbo import _common, job_queue, mesh_mfbo_case, mesh_study_case, solve_campaign_case, solve_mfbo_case
 from ro import mfbo_3d as bo
+from ro import q5_recovery
+from ro.q5_transcript import RECOVERY_ENV
 from ro.convergence_quality import evaluate_convergence_quality, metrics_from_summary_row
 from ro.geometry_registry import mfbo_pillar_n_active
 from ro.init_from import resolve_init_from_leaf
@@ -190,6 +192,7 @@ class Worker:
         self.reserve = reserve
         self.smoke = smoke
         self.retry_incomplete = retry_incomplete
+        self.q5_sources = None
         self.journal = self.attempt / "phases.json"
         self.phases = read_object(self.journal)
 
@@ -232,6 +235,9 @@ class Worker:
 
     def launch(self, script, args, *, discovery=False):
         env = dict(os.environ, RO_DATA_ROOT=str(self.data))
+        env.pop(RECOVERY_ENV, None)
+        if self.q5_sources and script == "scripts/mfbo/mesh_mfbo_case.py":
+            env[RECOVERY_ENV] = self.q5_sources["mesh_directory"]
         for var in ("PYFLUENT_SKIP_VALIDATION", "PYFLUENT_RUN_CONFIG", "PYFLUENT_RUN_OVERRIDES",
                     "PYFLUENT_POST_CONFIG", "PYFLUENT_POST_OVERRIDES", "RO_PROCESS_SCAN",
                     "RO_VALIDATION_MEMBRANE", "RO_DISCOVERY_CONSOLE", "RO_DISCOVERY_LOG"):
@@ -590,13 +596,33 @@ class Worker:
         output["mesh"] = mesh
         return output
 
+    def stage_q5_cad(self, geometry):
+        origin = q5_recovery.cad_directory(self.sources, self.job)
+        hashes = self.q5_sources["cad_hashes"]
+        if q5_recovery.cad_hashes(origin, self.job) != hashes:
+            raise Blocked("Original Q5 CAD evidence changed.")
+        for name, digest in hashes.items():
+            self.copy(origin / name, geometry / name, expected=digest)
+        if q5_recovery.cad_hashes(geometry, self.job) != hashes:
+            raise Blocked("Staged Q5 CAD evidence differs.")
+
     def solve_factorial(self):
         j = self.job
         geo, mesh, run, level = (j[k] for k in ("geo", "mesh", "run", "level"))
-        model = self.safe(self.root / "models/q5" / j["mesh_group"])
+        recovery = self.q5_sources
+        model = self.safe(self.root / "m" if recovery else self.root / "models/q5" / j["mesh_group"])
         geometry, model_mesh, _ = paths(model, "pillar", geo, mesh, run)
-        self.ensure_cad(model, j)
+        if recovery:
+            if (str(model_mesh) != recovery["mesh_directory"] or str(geometry) != recovery["recovery_cad"]
+                    or j["id"] not in q5_recovery.IDS):
+                raise Blocked("Unexpected Q5 recovery model path or job.")
+            self.phase("stage_cad", lambda: self.stage_q5_cad(geometry))
+            binding = self.safe(model / "shared_mesh.json")
+        else:
+            self.ensure_cad(model, j)
         if not (model_mesh / "manifest.json").is_file():
+            if recovery and (j["id"] != "25" or binding.exists()):
+                raise Blocked("Only Job 25 can build the shared Q5 recovery mesh.")
             if model_mesh.exists():
                 raise Blocked(f"Shared factorial mesh attempt needs review: {model_mesh}")
             mesh_args = [
@@ -607,12 +633,23 @@ class Worker:
             ]
             self.phase("mesh", lambda: self.launch("scripts/mfbo/mesh_mfbo_case.py", mesh_args, discovery=True),
                        extra_gib=5)
+            if recovery:
+                verified = q5_recovery.check_mesh(model_mesh, j, recovery["cad_hashes"][geo + ".pmdb"])
+                atomic_json(binding, verified)
+        if recovery:
+            verified = q5_recovery.check_mesh(model_mesh, j, recovery["cad_hashes"][geo + ".pmdb"])
+            if read_object(binding) != verified:
+                raise Blocked("Q5 recovery shared mesh binding missing or changed.")
         local_geometry, local_mesh, leaf = paths(self.data, "pillar", geo, mesh, run)
         pmdb = geometry / f"{geo}.pmdb"
         cad_meta = geometry / f"{geo}_meta.json"
         self.copy(pmdb, local_geometry / pmdb.name, link_local=True)
         self.copy(cad_meta, local_geometry / cad_meta.name, link_local=True)
-        shared = self.copy_mesh(model_mesh, local_mesh, geo, mesh, local=True)
+        if recovery and leaf.exists():
+            shared = read_object(model_mesh / "manifest.json")
+            q5_recovery.resume_mesh(self.safe(local_mesh), self.safe(leaf), shared, j)
+        else:
+            shared = self.copy_mesh(model_mesh, local_mesh, geo, mesh, local=True)
         native_record = self.attempt / "native.json"
         if not native_record.is_file():
             if leaf.exists():
@@ -634,6 +671,13 @@ class Worker:
             atomic_json(native_record, {"manifest": native, "report_hashes": artifacts,
                                        "native_cp_c_modulus": number(native_wide.get("cpc_window_avg_flux"))})
         native = read_object(native_record)
+        if recovery:
+            manifest, _, pair = source_pair(leaf)
+            original = native["manifest"]
+            if (tuple(original.get(k) for k in ("final_case_sha256", "final_data_sha256")) != pair
+                    or original.get("mesh_sha256") != shared["mesh_sha256"]
+                    or manifest.get("init_from") or manifest.get("run_id") != run):
+                raise Blocked(f"Q5 native solve provenance differs: {leaf}")
         if (report_binding_status(leaf) != "bound" or
                 not (leaf / "post/reports/validation_membrane.npz").is_file()):
             self.phase("diagnostic_extract", lambda: self.extract(leaf, level=level), extra_gib=3)
@@ -654,6 +698,16 @@ class Worker:
         result["mesh"] = shared
         result["factors"] = j["factors"]
         result["stopping_bundle"] = level
+        if recovery:
+            if shared["mesh_sha256"] != verified[f"{geo}_{mesh}.msh.h5"]:
+                raise Blocked("Q5 mesh changed during staging.")
+            result["artifacts"].update({str(model_mesh / name): digest for name, digest in verified.items()})
+            result["artifacts"][str(binding)] = sha256_file(binding)
+            for path in (native_record, self.attempt / "native.csv", leaf / UDF):
+                result["artifacts"][str(self.safe(path))] = sha256_file(path)
+            result["cad_source"] = recovery["cad_source"]
+            result["cad_staging_s"] = sum(p["wall_s"] for p in self.phases["stage_cad"])
+            result["mesh_solve_extract_s"] = None if None in measured[1:] else sum(measured[1:])
         return result
 
     def travel(self):

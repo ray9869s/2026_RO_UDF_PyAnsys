@@ -150,9 +150,9 @@ def thesis_check(series):
     return tables
 
 
-def factorial(rows):
+def factorial(rows, *, extra_fields=()):
     fields = ("cp_c_excess", "installed_lmh", "pressure_gradient_pa_per_m",
-              "solver_s", "extraction_s", "standardized_total_s")
+              "solver_s", "extraction_s", "standardized_total_s", *extra_fields)
     combos = {tuple(r["factors"][k] for k in "ABC") for r in rows}
     if len(rows) != 8 or len(combos) != 8:
         return {"complete": False, "effects": {}}

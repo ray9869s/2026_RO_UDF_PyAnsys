@@ -28,6 +28,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from mfbo import job_queue
+from ro import q5_recovery
 from mfbo.validation_worker import Worker, bo_config, disk_check, evaluation_token, verify_bo_reference
 from ro.host_lock import host_lock_path
 from ro.mesh_spec import read_git_head
@@ -37,7 +38,7 @@ from ro.validation_analysis import (
     bo_report, difference, factorial, history_series, interpolate, matched_comparison, ranking, thesis_check,
 )
 from ro.validation_campaign import (
-    CAMPAIGN, FINE, INIT_RECOVERY_CAMPAIGN, INIT_SOURCE_VELOCITIES, STANDARD, TARGET, UDF, UDF_SHA,
+    CAMPAIGN, FINE, INIT_RECOVERY_CAMPAIGN, INIT_SOURCE_VELOCITIES, Q5_RECOVERY_CAMPAIGN, STANDARD, TARGET, UDF, UDF_SHA,
     Blocked, DiskBlocked, Unavailable, atomic_json,
     benchmark_inventory, contained, inventory_counts, plan, planned_root_text,
     r2_acceptance, read_object, resolved_sources, r4_sources, source_pair, workspace,
@@ -55,14 +56,22 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def campaign_id(args):
+    if args.q5_recovery:
+        return Q5_RECOVERY_CAMPAIGN
+    return INIT_RECOVERY_CAMPAIGN if args.init_recovery else CAMPAIGN
+
+
 def host_only(args):
     if os.name != "nt":
         raise ValueError("Only the plan command runs on WSL. Execution requires Windows Python.")
     os.environ.pop("RO_PROCESS_SCAN", None)
     os.environ["PYFLUENT_PROJECT_ROOT"] = str(REPO)
     os.environ.pop("PYFLUENT_SKIP_VALIDATION", None)
-    campaign = INIT_RECOVERY_CAMPAIGN if args.init_recovery else CAMPAIGN
+    campaign = campaign_id(args)
     default = DEFAULT_INIT_RECOVERY_ROOT if args.init_recovery else DEFAULT_ROOT
+    if args.q5_recovery:
+        default = f"{DEFAULT_SOURCE}/{campaign}"
     root = workspace(args.root or default, campaign=campaign)
     source = Path(args.sources)
     if not source.is_absolute() or source.resolve() != source:
@@ -201,6 +210,22 @@ def preflight_initialization_recovery(root, source, jobs, *, reserve, free_targe
         report = Worker(root, source, job, attempt, reserve).inspect_initialization()
         job["init_source_hashes"] = report["source_sha256"]
         print("INIT_PREFLIGHT", json.dumps({"id": job["id"], **report}, ensure_ascii=False))
+
+
+def preflight_q5(root, source, jobs, fidelity, args):
+    from configs import run_config
+
+    job_queue.require_no_live_fluent("Q5 recovery preflight")
+    if (sha256_file(REPO / "udfs" / UDF) != UDF_SHA
+            or os.environ.get("RO_FLUENT_MPI", "intel").casefold() != "intel"
+            or not (REPO / "templates" / run_config.template_case_file_name).is_file()):
+        raise Blocked("Check Q5 UDF, Intel MPI and original template case.")
+    parent = next(p for p in (root, *root.parents) if p.is_dir())
+    free = shutil.disk_usage(parent).free / 1024**3
+    inputs = q5_recovery.inspect_sources(root, source, jobs, fidelity, queue_fingerprint)
+    print("Q5_PREFLIGHT", json.dumps(dict(inputs, free_gib=free, reserve_gib=args.reserve_gib,
+          preferred_free_gib=args.preferred_free_gib, passes_production_disk_preflight=free >= args.preferred_free_gib)))
+    return inputs
 
 
 def bo_cad_preflight(source):
@@ -537,6 +562,8 @@ def run_queue(root, source, queue, args, *, smoke=False):
                     })
                     worker = Worker(root, source, j, directory, args.reserve_gib, smoke=smoke,
                                     retry_incomplete=args.new_attempt == j["id"])
+                    if queue.get("campaign_id") == Q5_RECOVERY_CAMPAIGN:
+                        worker.q5_sources = queue["q5_sources"]
                     started = time.time()
                     result = worker.run()
                     result["wall_time_s"] = time.time() - started
@@ -580,9 +607,11 @@ def queue_fingerprint(value):
 
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("command", choices=("plan","preflight","prepare","run","status","summarize","smoke"))
+    cli.add_argument("command", choices=("plan","preflight","prepare","run","status","summarize","smoke","combine-q5"))
     cli.add_argument("--root")
-    cli.add_argument("--init-recovery", action="store_true", help="Use a separate queue containing only 17A/17B.")
+    recovery = cli.add_mutually_exclusive_group()
+    recovery.add_argument("--init-recovery", action="store_true", help="Use a separate queue containing only 17A/17B.")
+    recovery.add_argument("--q5-recovery", action="store_true", help="Use a separate queue containing only 25/26B.")
     cli.add_argument("--sources", default=DEFAULT_SOURCE)
     cli.add_argument("--detailed", action="store_true")
     cli.add_argument("--inspection-log", type=Path, help="Optional operator output for the read-only WSL plan.")
@@ -600,10 +629,13 @@ def parser():
 def main(argv=None):
     args = parser().parse_args(argv)
     fidelity = read_object(FIDELITY)
-    campaign = INIT_RECOVERY_CAMPAIGN if args.init_recovery else CAMPAIGN
+    campaign = campaign_id(args)
+    if args.command == "combine-q5" and not args.q5_recovery:
+        raise ValueError("combine-q5 requires --q5-recovery.")
     if args.command == "plan":
-        if args.init_recovery:
-            display_plan(initialization_recovery_plan(fidelity),
+        if args.init_recovery or args.q5_recovery:
+            jobs = q5_recovery.recovery_plan(fidelity) if args.q5_recovery else initialization_recovery_plan(fidelity)
+            display_plan(jobs,
                          planned_root_text().with_name(campaign), detailed=args.detailed, campaign=campaign)
         else:
             sources = inspection_preview(args.inspection_log) if args.inspection_log else None
@@ -615,7 +647,11 @@ def main(argv=None):
         raise ValueError("Disk budgets must be finite, with 0 <= reserve < preferred.")
     queue_path = contained(root, root / "validation.queue.json")
     if args.command in {"preflight", "prepare"}:
-        if args.init_recovery:
+        if args.q5_recovery:
+            jobs = q5_recovery.recovery_plan(fidelity)
+            inputs = preflight_q5(root, source, jobs, fidelity, args)
+            inventory = []
+        elif args.init_recovery:
             jobs = initialization_recovery_plan(fidelity)
             preflight_initialization_recovery(root, source, jobs, reserve=args.reserve_gib,
                                               free_target=args.preferred_free_gib)
@@ -631,10 +667,16 @@ def main(argv=None):
             raise Blocked(f"Refusing to overwrite existing queue: {queue_path}")
         queue = dict(schema_version=1, campaign_id=campaign, created_at=utc_now(),
                      git_head=read_git_head(REPO), source_root=str(source), inventory=inventory, jobs=jobs)
+        if args.q5_recovery:
+            if root.exists() and any(root.iterdir()):
+                raise Blocked("Q5 recovery requires an unused output root.")
+            queue["q5_sources"] = inputs
         atomic_json(queue_path, dict(queue, fingerprint=queue_fingerprint(queue)))
         display_plan(jobs, root, detailed=args.detailed, campaign=campaign)
         return 0
     if args.command == "smoke":
+        if args.q5_recovery:
+            raise ValueError("Q5 recovery cannot run a production smoke job.")
         if args.init_recovery:
             raise ValueError("The two-job initialization recovery uses preflight, prepare and run.")
         inventory = preflight(root, source, reserve=args.reserve_gib, free_target=args.preferred_free_gib)
@@ -656,8 +698,19 @@ def main(argv=None):
         raise Blocked("Missing queue, altered configuration or historical source root mismatch.")
     if args.init_recovery and [j["id"] for j in queue["jobs"]] != list(INIT_SOURCE_VELOCITIES):
         raise Blocked("Unexpected roster in the initialization recovery queue.")
+    if args.q5_recovery and queue["jobs"] != q5_recovery.recovery_plan(fidelity):
+        raise Blocked("Unexpected Q5 recovery jobs or settings.")
     queue["fingerprint"] = given
     state = read_object(contained(root, root / "validation.state.json"))
+    if args.command == "combine-q5":
+        with runner_lock(root, "combine-q5"):
+            inputs = q5_recovery.inspect_sources(root, source, queue["jobs"], fidelity, queue_fingerprint)
+            if inputs != queue["q5_sources"]:
+                raise Blocked("Q5 production inputs changed after preparation.")
+            combined = q5_recovery.combine(root, source, queue, state, fidelity, verify_receipt)
+            atomic_json(contained(root, root / "q5_combined.json"), combined)
+            print("Q5_COMBINED", json.dumps(combined["analysis"]))
+        return 0
     if args.command == "status":
         for j in queue["jobs"]:
             record = state.get("jobs", {}).get(j["id"], {})
@@ -670,6 +723,8 @@ def main(argv=None):
         return 0
     if not args.confirm_production:
         raise Blocked("Production launch requires --confirm-production.")
+    if args.q5_recovery and preflight_q5(root, source, queue["jobs"], fidelity, args) != queue["q5_sources"]:
+        raise Blocked("Q5 CAD or production evidence changed after preparation.")
     selected = args.new_attempt or args.retry_job
     if selected and (not args.resume or selected not in {job["id"] for job in queue["jobs"]}):
         raise ValueError("An explicit retry requires --resume and an existing job id.")
