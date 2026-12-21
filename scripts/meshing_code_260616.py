@@ -54,6 +54,7 @@ from ro.prism_aspect import (
     split_is_usable,
 )
 from ro.paths import geometry_dir, mesh_dir, project_root, refuse_production_root
+from ro.q5_transcript import MeshTranscript, RECOVERY_ENV, workflow_paths
 
 
 def _sha256_file(path):
@@ -955,6 +956,15 @@ if __name__ == "__main__":
     mesh_file_path = resolved_paths["mesh_file"]
     mesh_run_record_path = resolved_paths["mesh_run_record"]
     surface_mesh_checkpoint_path = resolved_paths["surface_mesh_checkpoint"]
+    recovery_mesh = os.environ.get(RECOVERY_ENV)
+    if recovery_mesh:
+        from ro.validation_campaign import HF_MESH, Q5_RECOVERY_CAMPAIGN
+        expected = (Q5_RECOVERY_CAMPAIGN, "m", "meshes", "pillar", "MFP_d0750_h0056_f0400_n3", HF_MESH)
+        if (Path(recovery_mesh) != case_path or case_path.resolve() != case_path
+                or case_path.parts[-len(expected):] != expected):
+            raise ValueError("Q5 recovery mesh directory differs from the approved leaf.")
+        workflow_paths(case_path)
+        surface_mesh_checkpoint_path = case_path / "s.msh.h5"
 
     if not os.path.isfile(geo_full_path):
         raise FileNotFoundError(f"Geometry file not found: {geo_full_path}")
@@ -1385,10 +1395,16 @@ if __name__ == "__main__":
     run_error = ""
     mesh_metrics = {name: None for name in MESH_METRIC_NAMES}
     aspect_split = None
+    capture = None
+    quality_path = mesh_log_path
 
     try:
         os.chdir(case_path)
 
+        if recovery_mesh:
+            capture = MeshTranscript(mesh_log_path, geo_full_path, cfg.mesh_id)
+            if any((case_path / name).exists() for name in ("s.msh.h5", "v.msh.h5")):
+                raise RuntimeError("Existing recovery mesh files require review.")
         with phase_clock.phase("launch"):
             meshing = pyfluent.launch_fluent(
                 product_version=product_version,
@@ -1399,6 +1415,7 @@ if __name__ == "__main__":
                 ui_mode="gui",
                 graphics_driver=graphics_driver,
                 additional_arguments=fluent_mpi_argument(fluent_mpi),
+                **({"start_transcript": False} if capture else {}),
             )
 
         workflow = meshing.workflow
@@ -1411,6 +1428,8 @@ if __name__ == "__main__":
         print(f"Surface mesh checkpoint will be saved to: {surface_mesh_checkpoint_path}")
 
         print_meshing_input_summary()
+        if capture:
+            capture.emit(meshing, "BEGIN")
 
         # ======================================================
         # ##### [6] Start Workflow and Load Geometry #####
@@ -1541,21 +1560,25 @@ if __name__ == "__main__":
                     description="Surface mesh checkpoint",
                 )
 
-            # Flush, refuse a bad surface, then resume onto a sidecar file.
-            # transcript.start(file_name=) deletes its target, so the original
-            # log cannot be reopened for the volume-mesh portion.
-            meshing.transcript.stop()
-            transcript_is_running = False
+            # Recovery keeps one stream open across both gates. The original
+            # workflow restarts on a sidecar because start() deletes its target.
+            if capture:
+                capture.emit(meshing, "SURFACE")
+                quality_path = capture.capture("surface")
+            else:
+                meshing.transcript.stop()
+                transcript_is_running = False
             apply_surface_mesh_quality_gate(
-                log_path=mesh_log_path,
+                log_path=quality_path,
                 max_skewness_limit=max_skewness_threshold,
                 skewed_face_fraction_limit=skewed_face_fraction_threshold,
             )
-            continuation_log_path = surface_mesh_continuation_log_path(mesh_log_path)
-            meshing.transcript.start(
-                file_name=as_fluent_path(continuation_log_path)
-            )
-            transcript_is_running = True
+            if not capture:
+                continuation_log_path = surface_mesh_continuation_log_path(mesh_log_path)
+                meshing.transcript.start(
+                    file_name=as_fluent_path(continuation_log_path)
+                )
+                transcript_is_running = True
 
         # ======================================================
         # ##### [9b] Setup Periodic Boundaries (optional: after surface mesh) #####
@@ -1702,6 +1725,9 @@ if __name__ == "__main__":
                 print(format_aspect_split(aspect_split))
 
             # Stop the transcript to flush mesh quality output before parsing the log file.
+            if capture:
+                capture.emit(meshing, "END")
+                capture.capture("volume")
             meshing.transcript.stop()
             transcript_is_running = False
             if continuation_log_path is not None:
@@ -1714,7 +1740,7 @@ if __name__ == "__main__":
                     log_handle.write("\n")
 
             mesh_metrics = apply_mesh_quality_gate(
-                log_path=mesh_log_path,
+                log_path=quality_path,
                 min_orthogonal_quality_limit=min_orthogonal_quality_threshold,
                 max_aspect_ratio_limit=max_aspect_ratio_threshold,
                 max_skewness_limit=max_skewness_threshold,
@@ -1733,11 +1759,18 @@ if __name__ == "__main__":
         )
 
         with phase_clock.phase("write"):
+            output = case_path / "v.msh.h5" if capture else mesh_file_path
             write_mesh_file(
                 meshing_session=meshing,
-                output_path=mesh_file_path,
+                output_path=output,
                 description="Final volume mesh",
             )
+            if capture:
+                # Fluent also derives nested workflow filenames from the output stem.
+                # Publish the canonical volume name without a second data copy.
+                if not output.stat().st_size:
+                    raise RuntimeError("Empty recovery volume mesh.")
+                os.link(output, mesh_file_path)
         mesh_manifest_path = write_worker_mesh_manifest(
             cfg,
             case_path,
@@ -1796,6 +1829,11 @@ if __name__ == "__main__":
             timing = phase_clock.timing_fields(processor_count)
             if timing is not None:
                 record.update(timing)
+            if capture:
+                record["q5_transcript"] = capture.evidence
+                record["workflow_states"] = [
+                    str(p.relative_to(case_path)) for p in case_path.rglob("*.wft") if p.is_file()
+                ]
             # Watchdog stderr is usually benign noise; keep it out of
             # error_summary so real failures stay readable.
             watchdog_stderr = read_pyfluent_watchdog_err(case_path)

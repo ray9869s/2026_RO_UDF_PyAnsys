@@ -21,6 +21,7 @@ from ro.solver_common import make_base_case_name, sha256_file
 
 CAMPAIGN = "validation_20261216"
 INIT_RECOVERY_CAMPAIGN = "validation_20261216_init_recovery"
+Q5_RECOVERY_CAMPAIGN = "validation_20261216_q5_recovery"
 STANDARD = "max035_min006_cpg5_bl4_peel2_y1h020_bms034"
 FINE = STANDARD.removesuffix("034") + "020"
 HF_MESH = "max085_min006_cpg5_bl12s4_peel2"
@@ -109,6 +110,10 @@ def workspace(path, *, campaign=CAMPAIGN):
         raise ValueError(f"Validation root overlaps historical data: {resolved}")
     if campaign == INIT_RECOVERY_CAMPAIGN and any(p.name.casefold() == CAMPAIGN for p in resolved.parents):
         raise ValueError(f"Initialization recovery root overlaps the production campaign: {resolved}")
+    if campaign == Q5_RECOVERY_CAMPAIGN and any(
+        p.name.casefold() in (CAMPAIGN, INIT_RECOVERY_CAMPAIGN, Q5_RECOVERY_CAMPAIGN) for p in resolved.parents
+    ):
+        raise ValueError(f"Q5 recovery root overlaps another validation campaign: {resolved}")
     return resolved
 
 
