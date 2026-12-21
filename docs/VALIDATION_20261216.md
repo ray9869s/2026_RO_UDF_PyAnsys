@@ -33,6 +33,34 @@ The fixed historical target is `24.3895015837008 LMH`. The BO baseline is `eb5e8
 
 The face NPZ stores the sampled evaluation-window clip in report order. Face IDs are local row indices and sides are assigned by centroid z. Optional salt flux and shear stay unavailable when Fluent cannot supply that scalar. The metadata stores source-scale bulk inputs, plane integrals, cell assignments and per-cell shear aggregates. Historical originals stay present when verified temporary R final pairs are dropped.
 
+## Isolated Q5 recovery for 25 and 26B
+
+Keep the original queue at `c89319f1f6d94b3338a2c3d4250ed98b050694bd` and all its artifacts untouched. Wait for the production runner to exit and confirm the host is idle. Use a separately approved full checkout of `fix/validation-q5-mesh-recovery` at the approved SHA with the original verified template, Windows dependencies, Intel MPI and import paths rooted at the recovery checkout. Check the interpreter and the origins of `ro`, `ro.q5_recovery`, `ro.q5_transcript` and the worker scripts before preflight. The mesh and attempt directories need a local filesystem supporting hard links. Keep a connected interactive Windows session during the first supervised mesh.
+
+Run the following read-only checks in that checkout after deployment approval.
+
+```bash
+python -B scripts/mfbo/validation_20261216.py plan --q5-recovery --detailed
+python -B scripts/mfbo/validation_20261216.py preflight --q5-recovery --detailed
+```
+
+Expect exactly 25 and 26B, group `A+1B-1`, active cells 2–3 of 3 in the reporting window, and identical mesh settings. Preflight reads the original queue and state, requires six completed Q5 receipts and failed or blocked records for the two requested jobs. It checks the exact three-cell CAD under `validation_20261216/models/q5/A+1B-1/geometries/pillar/MFP_d0750_h0056_f0400_n3`. Only PMDB, metadata and measured CAD timing are copied. Missing or changed evidence blocks staging. Preflight reports disk readiness separately. The initial threshold defaults to 250 GiB with a 30 GiB runtime reserve. Use the same approved disk overrides at each step if changed.
+
+Use the following commands individually only after separate execution approval. The default recovery root is `C:/ro_data_mfbo/validation_20261216_q5_recovery`. Preparation requires an unused root. Keep any external console log outside this root until preparation succeeds.
+
+```bash
+python -B scripts/mfbo/validation_20261216.py prepare --q5-recovery --detailed
+python -B scripts/mfbo/validation_20261216.py run --q5-recovery --confirm-production
+python -B scripts/mfbo/validation_20261216.py status --q5-recovery
+python -B scripts/mfbo/validation_20261216.py combine-q5 --q5-recovery
+```
+
+Job 25 creates a single new volume mesh under `m/meshes/pillar`. The recovery worker starts one explicit stream, emits unique Scheme markers for this geometry, mesh and session, and waits for bounded surface and volume output before stopping the stream. A native `fluent-*.trn` fallback must be new, timestamp-compatible and uniquely bound to the current markers. The surface gate requires a full skewness table. Review `mesh_run_record.json` fields `q5_transcript` and `workflow_states`, the raw transcripts and the exact quality input `q5_quality.txt`. Check Windows for any remaining workflow write errors. Short stems `s` and `v` limit the derived workflow paths. The canonical final name links only to the gated volume mesh. `m/shared_mesh.json` binds the file and evidence hashes for both independent solves.
+
+If interrupted, check the host, locks and receipts before adding `--resume` to the same recovery run command. A valid native solve can resume at diagnostic extraction. An incomplete mesh or an unbound native solve requires review. Preserve the entire recovery root. A new attempt in that root cannot repair an incomplete shared model. Never point this runner at the original production root.
+
+The two-job summary is separate from `q5_combined.json`. The latter verifies six original and two recovery receipts and the four paired mesh identities. Its rows retain native acceptance, the v3 diagnostic, and per-job source provenance. Primary cost is `mesh_solve_extract_s` including the same measured mesh cost for each C pair. Secondary `standardized_total_s` includes measured CAD generation. Staging, extra diagnostic extraction and observed worker wall times remain separate. Review transcript wait times within measured meshing cost. Each reported effect is the sum of signed responses divided by four, using the product of the coded factors for interactions. A, B and C denote domain configuration (including the window), membrane layer count and stopping policy. HF-like levels are −1. A response missing any of the eight valid native observations has no effects. This unreplicated study gives descriptive effects for this geometry only.
+
 ## Isolated 17A/17B recovery
 
 Only after the original production queue has finished and the host is idle, use a separately approved recovery checkout. Leave the original checkout, blocked attempts, queue, state and receipts in place. Supply the existing Windows dependencies and a hash-verified copy of the original `templates/template_RO_setup.cas.h5` in the recovery checkout. Point `PYFLUENT_PROJECT_ROOT` and the import path at that checkout.
