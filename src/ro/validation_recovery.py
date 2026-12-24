@@ -169,6 +169,15 @@ def longest(directory):
     return max(lengths, default=None)
 
 
+def longest_by_child(directory):
+    """Longest path below each top-level entry (workflow files, checkpoints, post, ...)."""
+    directory = Path(directory)
+    if not directory.is_dir():
+        return {}
+    return {child.name: max([len(str(child))] + [len(str(p)) for p in child.rglob("*")])
+            for child in directory.iterdir()}
+
+
 def attempt_dir(root, state, jid):
     attempt = state["jobs"].get(jid, {}).get("attempt")
     return None if not attempt else root / "jobs" / jid / attempt
@@ -190,9 +199,11 @@ def path_budget(production_root, state, fidelity, roots):
     def check(stage, recovery, analog, *, enforced=True):
         inner = None if longest(analog) is None else longest(analog) - len(str(analog))
         predicted = None if inner is None else len(str(recovery)) + inner
+        shift = len(str(recovery)) - len(str(analog))
         checks.append(dict(stage=stage, recovery=str(recovery), analog=str(analog), predicted=predicted,
                            enforced=enforced, ok=None if predicted is None or budget is None
-                           else predicted <= budget))
+                           else predicted <= budget,
+                           subtrees={name: n + shift for name, n in sorted(longest_by_child(analog).items())}))
 
     def leaf(base, job):
         return base / "d/runs" / job["family"] / job["geo"] / job["mesh"] / job["run"]
@@ -213,18 +224,24 @@ def path_budget(production_root, state, fidelity, roots):
     if r01 is not None and "R01" in roots:
         check("R01:attempt", roots["R01"] / "jobs/R01/a01", r01)
     token = "0" * 16
-    for name, level, analog in (("HF", hf, "25C"), ("LF", lf, "26C")):
-        a = attempt_dir(production_root, state, analog)
-        if a is None or "Q6" not in roots:
+    for stage, jid in (("Q6", "28"), ("Q6S", "29")):
+        if stage not in roots:
             continue
-        j = jobs[analog]
-        geo = format_mfbo_pillar_geo_id(.75, .05625, .4, n_active=level["n_active"] if level.get("extended") else None)
-        data = roots["Q6"] / "bo/28/e" / token / "a01"
-        mesh, run = mesh_id_for_settings(level), run_id_for_level(BASE, level)
-        check(f"Q6:{name}:mesh", data / "meshes/pillar" / geo / mesh,
-              production_root / "models/q5" / j["mesh_group"] / "meshes/pillar" / j["geo"] / j["mesh"])
-        check(f"Q6:{name}:leaf", data / "runs/pillar" / geo / mesh / run, leaf(a, j))
-    for name in ("Q1", "R01", "Q6"):
+        for name, level, analog in (("HF", hf, "25C"), ("LF", lf, "26C")):
+            a = attempt_dir(production_root, state, analog)
+            if a is None:
+                continue
+            j = jobs[analog]
+            geo = format_mfbo_pillar_geo_id(.75, .05625, .4,
+                                            n_active=level["n_active"] if level.get("extended") else None)
+            data = roots[stage] / "bo" / jid / "e" / token / "a01"
+            mesh, run = mesh_id_for_settings(level), run_id_for_level(BASE, level)
+            # The mesh analog holds the meshing workflow files; the leaf analog holds
+            # the solve, checkpoints and the validation extraction.
+            check(f"{stage}:{name}:mesh", data / "meshes/pillar" / geo / mesh,
+                  production_root / "models/q5" / j["mesh_group"] / "meshes/pillar" / j["geo"] / j["mesh"])
+            check(f"{stage}:{name}:leaf", data / "runs/pillar" / geo / mesh / run, leaf(a, j))
+    for name in ("Q1", "R01", "Q6", "Q6S"):
         if name in roots and not any(c["stage"].startswith(name + ":") for c in checks):
             checks.append(dict(stage=f"{name}:no_production_analog", recovery=str(roots[name]), analog=None,
                                predicted=None, enforced=True, ok=None))

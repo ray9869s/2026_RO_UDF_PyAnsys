@@ -63,17 +63,45 @@ def cad_hashes(directory, job, *, require_timing=True):
                    x_active_m=[layout["x_active_0"], layout["x_active_1"]], x_outlet_m=layout["x_outlet"],
                    y_m=[layout["y_min"], layout["y_max"]], z_m=[layout["z_min"], layout["z_max"]],
                    filament_line_count=len(pillar_cad._filament_lines(nodes, layout)))
-    counts = info.get("face_counts", {})
     seconds = number(read_object(timing).get("generate_wall_time_s")) if timing in files else 1.0
-    if (info.get("geo_id") != geo or info.get("pmdb_sha256") != hashes[pmdb.name]
-            or info.get("inputs") != pillar_cad._meta_inputs(d_p_mm=dp, d_h_mm=dh, d_f_mm=df, geo_id=geo, n_active=n)
-            or info.get("derived") != derived or info.get("node_count") != len(nodes)
-            or info.get("registry") != pillar_registry_entry(geo, dp*mm, dh*mm, df*mm, n)
-            or set(counts) != set(pillar_cad._required_labels(dh*mm))
-            or any(type(v) is not int or v <= 0 for v in counts.values())
-            or seconds is None or seconds <= 0):
-        raise Blocked(f"Q5 CAD inputs, metadata, hash or timing differ: {directory}")
+    expected = dict(
+        geo_id=geo, pmdb_sha256=hashes[pmdb.name],
+        inputs=pillar_cad._meta_inputs(d_p_mm=dp, d_h_mm=dh, d_f_mm=df, geo_id=geo, n_active=n),
+        derived=derived, node_count=len(nodes),
+        registry=pillar_registry_entry(geo, dp*mm, dh*mm, df*mm, n))
+    problems = [f"{key}: meta {info.get(key)!r} != expected {value!r}"
+                for key, value in expected.items() if info.get(key) != value]
+    problems += face_count_problems(info.get("face_counts"), dh*mm)
+    if timing in files and (seconds is None or seconds <= 0):
+        problems.append(f"generate_wall_time_s: {seconds!r} is not a positive measured time")
+    if problems:
+        raise Blocked(f"Q5 CAD inputs, metadata, hash or timing differ: {directory}: " + "; ".join(problems))
     return hashes
+
+
+def face_count_problems(counts, d_h_m):
+    """The generator's face-count contract (``pillar_cad._classify_and_name``).
+
+    Every base label has faces. ``wall_spacer_hole`` is always recorded: with
+    faces when the pillar has a bore, and as an explicit 0 for a solid pillar.
+    """
+    if not isinstance(counts, dict):
+        return [f"face_counts: {counts!r} is not an object"]
+    expected = set(pillar_cad._BASE_LABELS) | {pillar_cad._HOLE_LABEL}
+    problems = []
+    if set(counts) != expected:
+        problems.append(f"face_counts labels: missing {sorted(expected - set(counts))}, "
+                        f"unexpected {sorted(set(counts) - expected)}")
+    for label in sorted(expected & set(counts)):
+        value = counts[label]
+        if type(value) is not int:
+            problems.append(f"face_counts[{label}]: {value!r} is not an integer")
+        elif label == pillar_cad._HOLE_LABEL and d_h_m == 0.0:
+            if value != 0:
+                problems.append(f"face_counts[{label}]: {value} faces on a solid pillar (d_h=0)")
+        elif value <= 0:
+            problems.append(f"face_counts[{label}]: {value} is not positive")
+    return problems
 
 
 def check_mesh(directory, job, cad_sha):

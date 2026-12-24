@@ -930,13 +930,21 @@ class Worker:
                     kwargs.pop("check", None)
                     kwargs["env"] = child_env(kwargs.get("env"), data)
                     started = time.perf_counter()
-                    code, timed_out = None, False
+                    code, timed_out, error = None, False, None
                     try:
                         code, timed_out = job_queue._run_with_timeout(argv, timeout_s=None, **kwargs)
                         return subprocess.CompletedProcess(argv, code if not timed_out else 75)
+                    except BaseException as exc:
+                        # No return code: the child never ran or the controller failed
+                        # around it. The driver would report DriverFailed(stage, None),
+                        # a CFD stage failure; record the cause as a fault instead.
+                        error = f"{type(exc).__name__}: {exc}"
+                        faults.append(exc)
+                        raise
                     finally:
                         external_stage_execution.append({"script": Path(argv[1]).name, "returncode": code,
-                                                         "controller_wall_s": time.perf_counter()-started})
+                                                         "controller_wall_s": time.perf_counter()-started,
+                                                         **({"error": error} if error else {})})
                         atomic_json(data / "external_stage_execution.json", external_stage_execution)
 
                 drivers = guard_drivers(make_drivers(data, runner=guarded_run), faults)

@@ -28,9 +28,12 @@ RECOVERY_CAMPAIGN = "validation_20261216_recovery"
 # derived Fluent paths never exceed lengths the production campaign produced.
 Q1_RECOVERY_CAMPAIGN = "vrec_20261216_q1"
 R01_RECOVERY_CAMPAIGN = "vrec_20261216_r01"
-Q6_RECOVERY_CAMPAIGN = "vrec_20261216_q6"
+# BO evaluations nest bo/<id>/e/<token16>/a01 above the Q5-length mesh and leaf
+# paths, so the Q6 roots are short: the Windows preflight measured 256 characters
+# under "vrec_20261216_q6" against a production longest path of 254.
+Q6_RECOVERY_CAMPAIGN = "vr6"
 # One throwaway evaluation through the real BO driver path. Never read by the searches.
-Q6_SMOKE_CAMPAIGN = "vrec_20261216_q6s"
+Q6_SMOKE_CAMPAIGN = "vr6s"
 NEW_RECOVERY_CAMPAIGNS = (Q1_RECOVERY_CAMPAIGN, R01_RECOVERY_CAMPAIGN, Q6_RECOVERY_CAMPAIGN, RECOVERY_CAMPAIGN,
                           Q6_SMOKE_CAMPAIGN)
 ALL_CAMPAIGNS = (CAMPAIGN, INIT_RECOVERY_CAMPAIGN, Q5_RECOVERY_CAMPAIGN, *NEW_RECOVERY_CAMPAIGNS)

@@ -5,6 +5,7 @@ so ``make_drivers`` -> ``_Worker._run`` -> ``guarded_run`` run unmodified.
 """
 
 import csv
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -179,6 +180,42 @@ def test_child_stage_failure_stays_a_cfd_failure(tmp_path, scripts, monkeypatch)
     outcome = worker.evaluator(config, work)(config.initial_hf[0], "HF")
     assert outcome.status == "execution_failed" and outcome.failure_class is not None
     assert absorbed_exception(outcome.status, outcome.failure_reason, outcome.failure_class) is None
+
+
+@pytest.mark.parametrize("stage", ["mesh_mfbo_case.py", "solve_mfbo_case.py"])
+def test_runner_os_error_is_infrastructure_not_a_cfd_failure(tmp_path, scripts, monkeypatch, stage):
+    """Windows smoke: solve returncode null, execution_failed/leaf_not_successful.
+
+    ``_Worker._run`` turns an OSError from the runner into DriverFailed(stage, None),
+    which reads as a CFD stage failure. The child never returned, so it is a fault.
+    """
+    worker, config, work, _ = make_q6(tmp_path, scripts, monkeypatch)
+    children = SyntheticChildren()
+
+    def runner(argv, **kwargs):
+        if Path(argv[1]).name == stage:
+            raise FileNotFoundError(3, "The system cannot find the path specified", "C:/long/path")
+        return children(argv, **kwargs)
+
+    monkeypatch.setattr(scripts["job_queue"], "_run_with_timeout", runner)
+    design = config.initial_hf[0]
+    with pytest.raises(Blocked, match=r"not a CFD result \(infrastructure\): FileNotFoundError: .*C:/long/path"):
+        worker.evaluator(config, work)(design, "LF")
+    data = work / "e" / scripts["worker"].evaluation_token(design, "LF") / "a01"
+    request = read_object(data / "evaluation_request.json")
+    assert request["phase"] == "controller_error" and request["failure_class"] == "infrastructure"
+    stages = json.loads((data / "external_stage_execution.json").read_text(encoding="utf-8"))
+    assert stages[-1]["script"] == stage and stages[-1]["returncode"] is None
+    assert stages[-1]["error"].startswith("FileNotFoundError: ")
+    assert not (data.parent / "result.json").exists()
+
+
+def test_runner_programming_error_is_a_controller_error(tmp_path, scripts, monkeypatch):
+    worker, config, work, _ = make_q6(tmp_path, scripts, monkeypatch)
+    monkeypatch.setattr(scripts["job_queue"], "_run_with_timeout",
+                        lambda argv, **kwargs: (_ for _ in ()).throw(KeyError("argv")))
+    with pytest.raises(ControllerError, match="controller_error"):
+        worker.evaluator(config, work)(config.initial_hf[0], "HF")
 
 
 def test_absorbed_exception_outside_drivers_is_detected():

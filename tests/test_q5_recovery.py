@@ -3,12 +3,11 @@
 from contextlib import nullcontext
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
+from helpers import check_path_room, generator_pillar_meta, require_path_room
 from ro import pillar_cad as cad, q5_recovery as q5
-from ro.geometry_registry import pillar_registry_entry
 from ro.solver_common import sha256_file
 from ro.validation_campaign import (
     Blocked, CAMPAIGN, Q5_RECOVERY_CAMPAIGN, UDF, atomic_json, plan, read_object, workspace,
@@ -27,15 +26,8 @@ def make_cad(source, monkeypatch):
     pmdb = directory / (geo + ".pmdb")
     pmdb.write_bytes(b"synthetic CAD")
     dp, dh, df = map(float, job["dimensions"])
-    layout = cad._layout_from_config(df * .001, n_active=3)
-    nodes = cad._nodes(layout)
-    monkeypatch.setattr(cad, "pyansys_geometry", SimpleNamespace(__version__="fixture"), raising=False)
-    info = cad._meta_payload(
-        geo_id=geo, d_p_mm=dp, d_h_mm=dh, d_f_mm=df, layout=layout,
-        d_p_m=dp*.001, d_h_m=dh*.001, nodes=nodes,
-        line_count=len(cad._filament_lines(nodes, layout)),
-        counts={name: 1 for name in cad._required_labels(dh*.001)}, backend_version="fixture",
-        registry=pillar_registry_entry(geo, dp*.001, dh*.001, df*.001, 3), pmdb_sha256=sha256_file(pmdb))
+    info = generator_pillar_meta(geo_id=geo, d_p_mm=dp, d_h_mm=dh, d_f_mm=df, n_active=3,
+                                 pmdb_sha256=sha256_file(pmdb), backend_version="fixture")
     atomic_json(directory / (geo + "_meta.json"), info)
     cad.write_generate_timing(directory, geo, 27.0, session_reused=True)
     return directory
@@ -171,9 +163,14 @@ def make_production(source, cli, monkeypatch):
     return root
 
 
+# Longest path below tmp_path: jobs/26B/a01/d/meshes/.../<geo>_<mesh>.msh.h5
+Q5_TREE = 181
+
+
 @pytest.mark.parametrize("interrupt", [False, True])
 def test_q5_only_fresh_pair_replay_and_combine(tmp_path, monkeypatch, cli, interrupt):
     from mfbo import validation_worker as worker
+    require_path_room(tmp_path, Q5_TREE)
 
     production = make_production(tmp_path, cli, monkeypatch)
     protected = {p: p.read_bytes() for p in production.rglob("*") if p.is_file()}
@@ -233,6 +230,7 @@ def test_q5_only_fresh_pair_replay_and_combine(tmp_path, monkeypatch, cli, inter
     atomic_json(path, dict(read_object(path), mesh_sha256="b"*64))
     with pytest.raises(Blocked, match="paired mesh"):
         cli.main(["combine-q5", "--q5-recovery"])
+    check_path_room(tmp_path, Q5_TREE)
 
 
 def test_incomplete_checkpoint_never_reused(tmp_path):
@@ -267,3 +265,70 @@ def test_refuse_wrong_production_state(tmp_path, cli, monkeypatch, change):
     atomic_json(root / "validation.state.json", state)
     with pytest.raises(Blocked):
         q5.inspect_sources(tmp_path / Q5_RECOVERY_CAMPAIGN, tmp_path, JOBS, FIDELITY, cli.queue_fingerprint)
+
+
+def write_generator_cad(directory, job):
+    geo = job["geo"]
+    directory.mkdir(parents=True)
+    pmdb = directory / (geo + ".pmdb")
+    pmdb.write_bytes(geo.encode())
+    dp, dh, df = map(float, job["dimensions"])
+    n = (job.get("level") or {}).get("n_active") or 7
+    atomic_json(directory / (geo + "_meta.json"), generator_pillar_meta(
+        geo_id=geo, d_p_mm=dp, d_h_mm=dh, d_f_mm=df, n_active=n, pmdb_sha256=sha256_file(pmdb)))
+    return directory / (geo + "_meta.json")
+
+
+Q1_JOBS = {j["geo"]: j for j in plan(FIDELITY) if j["group"] == "Q1" and j.get("dimensions")}
+SOLID = "MFP_d0750_h0000_f0400"
+BORED = "MFP_d0750_h0075_f0400"
+
+
+@pytest.mark.parametrize("geo", sorted(Q1_JOBS))
+def test_generator_face_counts_pass_for_every_q1_design(tmp_path, geo):
+    """Solid pillars carry the generator's explicit wall_spacer_hole: 0."""
+    job = Q1_JOBS[geo]
+    meta = write_generator_cad(tmp_path / geo, job)
+    counts = read_object(meta)["face_counts"]
+    assert set(counts) == set(cad._BASE_LABELS) | {cad._HOLE_LABEL}
+    assert (counts[cad._HOLE_LABEL] == 0) == (float(job["dimensions"][1]) == 0.0)
+    assert len(q5.cad_hashes(tmp_path / geo, job, require_timing=False)) == 2
+
+
+@pytest.mark.parametrize("geo, change, field", [
+    (SOLID, lambda c: c.update(wall_spacer_hole=1), "face_counts[wall_spacer_hole]: 1 faces on a solid"),
+    (SOLID, lambda c: c.pop("wall_spacer_hole"), "missing ['wall_spacer_hole']"),
+    (BORED, lambda c: c.update(wall_spacer_hole=0), "face_counts[wall_spacer_hole]: 0 is not positive"),
+    (BORED, lambda c: c.pop("wall_spacer_hole"), "missing ['wall_spacer_hole']"),
+    (SOLID, lambda c: c.update(inlet=0), "face_counts[inlet]: 0 is not positive"),
+    (BORED, lambda c: c.update(wall_top_mem=True), "face_counts[wall_top_mem]: True is not an integer"),
+    (SOLID, lambda c: c.update(wall_spacer_hole=0.0), "face_counts[wall_spacer_hole]: 0.0 is not an integer"),
+    (SOLID, lambda c: c.update(wall_extra=1), "unexpected ['wall_extra']"),
+])
+def test_face_count_contract_names_the_field(tmp_path, geo, change, field):
+    job = Q1_JOBS[geo]
+    meta = write_generator_cad(tmp_path / geo, job)
+    info = read_object(meta)
+    change(info["face_counts"])
+    atomic_json(meta, info)
+    with pytest.raises(Blocked) as error:
+        q5.cad_hashes(tmp_path / geo, job, require_timing=False)
+    assert field in str(error.value)
+
+
+@pytest.mark.parametrize("key, value, field", [
+    ("inputs", {"d_p_mm": .75, "d_h_mm": 0.0, "d_f_mm": .4, "geo_id": "x"}, "inputs: meta"),
+    ("node_count", 1, "node_count: meta 1 != expected"),
+    ("pmdb_sha256", "0" * 64, "pmdb_sha256: meta '" + "0" * 64),
+    ("geo_id", "other", "geo_id: meta 'other'"),
+])
+def test_cad_mismatch_names_the_field(tmp_path, key, value, field):
+    job = Q1_JOBS[SOLID]
+    meta = write_generator_cad(tmp_path / SOLID, job)
+    info = read_object(meta)
+    info[key] = value
+    atomic_json(meta, info)
+    with pytest.raises(Blocked) as error:
+        q5.cad_hashes(tmp_path / SOLID, job, require_timing=False)
+    assert field in str(error.value)
+    assert "face_counts" not in str(error.value)

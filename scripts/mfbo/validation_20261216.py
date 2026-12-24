@@ -667,6 +667,8 @@ def run_queue(root, source, queue, args, *, smoke=False):
                              getattr(exc, "failure_class", "controller_error"))
                 with (directory / "errors.log").open("a", encoding="utf-8") as handle:
                     handle.write(traceback.format_exc())
+                print(f"{entry['status']} {j['id']} ({entry['failure_class']}): {entry['reason']} "
+                      f"[traceback: {directory / 'errors.log'}]", flush=True)
                 errors = True
                 if out_of_space or isinstance(exc, KeyboardInterrupt):
                     break

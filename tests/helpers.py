@@ -196,3 +196,77 @@ def cup_columns(cp_live=None, cp_all=None, *, cup=600.0, midplane=600.0, cell=7,
             "cm_area_mean_window": cp_ref + float(cp_all) * (midplane - cp_ref),
         })
     return row
+
+
+def generator_pillar_meta(*, geo_id, d_p_mm, d_h_mm, d_f_mm, n_active, pmdb_sha256, backend_version="25.1"):
+    """Pillar CAD meta exactly as ``generate_pillar_cad.py`` writes it.
+
+    The face counts come from the generator's own ``_classify_and_name`` over
+    stand-in faces (one per label, three per membrane side), so a solid pillar
+    records ``wall_spacer_hole: 0`` the way the real Discovery run does. Only
+    the Discovery geometry queries are replaced; the counting logic is not.
+    """
+    from unittest import mock
+
+    from ro import pillar_cad as cad
+    from ro.geometry_registry import pillar_registry_entry
+
+    mm = cad.MM_TO_M
+    layout = cad._layout_from_config(d_f_mm * mm, n_active=n_active)
+    nodes = cad._nodes(layout)
+    plane, cylinder = object(), object()
+    a2 = layout["a_m"] ** 2
+    areas = (layout["n_buffer_in"] * a2, layout["n_buffer_out"] * a2, 0.5 * layout["n_active"] * a2)
+    labels = [(label, plane) for label in cad._BASE_LABELS
+              if not label.startswith(("wall_top_", "wall_bottom_"))
+              and label not in ("wall_spacer_pillar", "wall_spacer_filament")]
+    labels += [("wall_spacer_pillar", cylinder), ("wall_spacer_filament", cylinder)]
+    if d_h_mm > 0.0:
+        labels.append((cad._HOLE_LABEL, cylinder))
+    faces = [types.SimpleNamespace(id=f"f{i}", label=label, surface_type=kind, area=None)
+             for i, (label, kind) in enumerate(labels)]
+    for side in ("top", "bottom"):
+        faces += [types.SimpleNamespace(id=f"{side}{i}", label=f"membrane_{side}", surface_type=plane, area=area)
+                  for i, area in enumerate(areas)]
+    design = types.SimpleNamespace(create_named_selection=lambda label, faces: None)
+    with mock.patch.multiple(
+            cad, SurfaceType=types.SimpleNamespace(SURFACETYPE_PLANE=plane, SURFACETYPE_CYLINDER=cylinder),
+            _plane_label=lambda face, layout: face.label, _cylinder_label=lambda face, *a: face.label,
+            _require_axis_near_node=lambda face, nodes: None, create=True), \
+            mock.patch.object(cad, "pyansys_geometry", types.SimpleNamespace(__version__="fixture"), create=True):
+        counts = cad._classify_and_name(design, types.SimpleNamespace(faces=faces), layout, nodes,
+                                        d_p_mm * mm, d_h_mm * mm)
+        return cad._meta_payload(
+            geo_id=geo_id, d_p_mm=d_p_mm, d_h_mm=d_h_mm, d_f_mm=d_f_mm, layout=layout,
+            d_p_m=d_p_mm * mm, d_h_m=d_h_mm * mm, nodes=nodes,
+            line_count=len(cad._filament_lines(nodes, layout)), counts=counts,
+            backend_version=backend_version,
+            registry=pillar_registry_entry(geo_id, d_p_mm * mm, d_h_mm * mm, d_f_mm * mm, n_active),
+            pmdb_sha256=pmdb_sha256)
+
+
+WINDOWS_MAX_PATH = 260
+
+
+def require_path_room(tmp_path, relative_longest):
+    """Fail early, with the cause, when ``tmp_path`` cannot hold the test's tree on Windows.
+
+    Without long-path support Windows refuses any path of 260 characters or
+    more (WinError 3), deep inside a synthetic worker where the cause is easy
+    to lose. ``relative_longest`` is the longest path the test writes below
+    ``tmp_path``; ``check_path_room`` keeps that number honest on every OS.
+    """
+    import os
+
+    import pytest
+
+    need = len(str(tmp_path)) + 1 + relative_longest
+    if os.name == "nt" and need >= WINDOWS_MAX_PATH:
+        pytest.fail(f"tmp_path is {len(str(tmp_path))} characters and this test writes paths up to {need} "
+                    f">= Windows MAX_PATH {WINDOWS_MAX_PATH}. Rerun with a short new --basetemp "
+                    f"(for example C:/pt/<new>): {tmp_path}", pytrace=False)
+
+
+def check_path_room(tmp_path, relative_longest):
+    longest = max((len(str(p)) - len(str(tmp_path)) - 1 for p in Path(tmp_path).rglob("*")), default=0)
+    assert longest <= relative_longest, f"declared path room {relative_longest} < written {longest}"

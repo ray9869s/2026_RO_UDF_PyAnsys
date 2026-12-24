@@ -167,10 +167,13 @@ class TestFluentPathParity:
             abspath = common.path_to_fluent_str(case_file)
             assert resolved == legacy_fluent_path(case_file)
             assert resolved != abspath
-            real_root = PurePosixPath(str(real_dir.resolve())).as_posix()
-            link_root = PurePosixPath(str(link_dir)).as_posix()
+            # Native paths to forward slashes: PurePosixPath(str(...)) keeps Windows
+            # backslashes, so the comparison must start from the native Path.
+            real_root = real_dir.resolve().as_posix()
+            link_root = link_dir.as_posix()
             assert real_root in PurePosixPath(resolved).as_posix()
             assert link_root in PurePosixPath(abspath).as_posix()
+            assert real_root not in PurePosixPath(abspath).as_posix()
 
     def test_rerun07_uses_resolved_helper(self, rerun07, common):
         sample = RESULTS_ROOT / "Sin_ST" / "u0p2_p4M"

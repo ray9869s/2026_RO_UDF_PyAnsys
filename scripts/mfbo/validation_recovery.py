@@ -130,7 +130,8 @@ def evidence(root, source, fidelity):
     """Everything the sealed plan records. Read-only."""
     production, queue, state, key = recovery.production(source, stage_cli.queue_fingerprint)
     roster = recovery.roster_status(queue, state)
-    budget = recovery.path_budget(production, state, fidelity, stage_roots(root))
+    budget = recovery.path_budget(production, state, fidelity,
+                                  stage_roots(root) | {"Q6S": source / Q6_SMOKE_CAMPAIGN})
     estimate = recovery.estimates(production, state, receipts(production, state))
     return dict(production_root=str(production), production_fingerprint=key, roster=roster,
                 superseded_production_q6=recovery.q6_production_evidence(production, state),

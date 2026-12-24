@@ -13,10 +13,11 @@ import pytest
 from ro import q5_recovery, validation_recovery as recovery
 from ro.solver_common import sha256_file
 from ro.validation_campaign import (
-    BASE, CAMPAIGN, Q1_RECOVERY_CAMPAIGN, Q6_RECOVERY_CAMPAIGN, R01_RECOVERY_CAMPAIGN, RECOVERY_CAMPAIGN,
+    BASE, CAMPAIGN, Q1_RECOVERY_CAMPAIGN, Q6_RECOVERY_CAMPAIGN, Q6_SMOKE_CAMPAIGN, R01_RECOVERY_CAMPAIGN, RECOVERY_CAMPAIGN,
     STANDARD, Blocked, atomic_json, plan, read_object, workspace,
 )
 from ro.validation_search import ControllerError, SearchIncomplete
+from helpers import check_path_room, generator_pillar_meta, require_path_room
 from test_validation_q6_guard import SyntheticChildren, grid_points, write_cad
 
 REPO = Path(__file__).resolve().parents[1]
@@ -154,29 +155,20 @@ def test_restaged_extract_does_not_recompare_rebuilt_udf_products(tmp_path, scri
         w.clone_solution(job["source_id"], expected=job["hashes"])
 
 
-def test_q1_cad_decisions_are_exact(tmp_path, monkeypatch):
-    from ro import pillar_cad as cad
-    from ro.geometry_registry import pillar_registry_entry
-    from types import SimpleNamespace
-
+def test_q1_cad_decisions_are_exact(tmp_path):
     make_production(tmp_path)
     cad_root = tmp_path / CAMPAIGN / "models/v3"
     jobs = recovery.q1_plan(FIDELITY)
-    monkeypatch.setattr(cad, "pyansys_geometry", SimpleNamespace(__version__="fixture"), raising=False)
-    for job in jobs[:2]:
+    assert sum(float(j["dimensions"][1]) == 0.0 for j in jobs) == 3
+    for job in jobs[:-1]:
         geo = job["geo"]
         directory = cad_root / "geometries/pillar" / geo
         directory.mkdir(parents=True)
         pmdb = directory / f"{geo}.pmdb"
         pmdb.write_bytes(geo.encode())
         dp, dh, df = map(float, job["dimensions"])
-        layout = cad._layout_from_config(df * .001, n_active=7)
-        nodes = cad._nodes(layout)
-        info = cad._meta_payload(geo_id=geo, d_p_mm=dp, d_h_mm=dh, d_f_mm=df, layout=layout, d_p_m=dp * .001,
-                                 d_h_m=dh * .001, nodes=nodes, line_count=len(cad._filament_lines(nodes, layout)),
-                                 counts={n: 1 for n in cad._required_labels(dh * .001)}, backend_version="25.1",
-                                 registry=pillar_registry_entry(geo, dp * .001, dh * .001, df * .001, 7),
-                                 pmdb_sha256=sha256_file(pmdb))
+        info = generator_pillar_meta(geo_id=geo, d_p_mm=dp, d_h_mm=dh, d_f_mm=df, n_active=7,
+                                     pmdb_sha256=sha256_file(pmdb))
         atomic_json(directory / f"{geo}_meta.json", info)
     # The second design carries the one-ULP grid spelling: not the exact decimal input.
     meta = cad_root / "geometries/pillar" / jobs[1]["geo"] / f"{jobs[1]['geo']}_meta.json"
@@ -184,9 +176,15 @@ def test_q1_cad_decisions_are_exact(tmp_path, monkeypatch):
     info["inputs"]["d_h_mm"] = 0.07500000000000001
     atomic_json(meta, info)
     decisions = recovery.inspect_q1_cad(tmp_path, jobs, cad_root)
-    assert decisions[jobs[0]["geo"]]["decision"] == "reuse"
-    assert decisions[jobs[1]["geo"]]["decision"] == "mismatch"
-    assert all(decisions[j["geo"]]["decision"] == "generate" for j in jobs[2:])
+    assert {j["geo"]: decisions[j["geo"]]["decision"] for j in jobs} == {
+        j["geo"]: "mismatch" if j is jobs[1] else "generate" if j is jobs[-1] else "reuse" for j in jobs}
+    # Solid pillars (Jobs 2, 6, 7) are reused with the generator's explicit zero hole count.
+    solids = [j for j in jobs if float(j["dimensions"][1]) == 0.0]
+    assert [j["id"] for j in solids] == ["2", "6", "7"]
+    for j in solids:
+        assert decisions[j["geo"]]["provenance"]["face_counts"]["wall_spacer_hole"] == 0
+    assert "inputs: meta" in decisions[jobs[1]["geo"]]["reason"]
+    assert "0.07500000000000001" in decisions[jobs[1]["geo"]]["reason"]
 
 
 def test_new_recovery_roots_never_nest_in_campaigns(tmp_path):
@@ -198,10 +196,12 @@ def test_new_recovery_roots_never_nest_in_campaigns(tmp_path):
 
 
 def test_path_budget_uses_production_lengths(tmp_path):
+    # Short relative names: the fixture must stay well inside Windows MAX_PATH even
+    # under a long pytest base directory. Prediction depends on relative lengths only.
     root, queue, state = make_production(tmp_path)
     jobs = {j["id"]: j for j in plan(FIDELITY)}
     first = jobs["1"]
-    deep = root / "models/v3/meshes/pillar" / first["geo"] / first["mesh"] / ("w" * 60) / "TaskObject3.msh.h5"
+    deep = root / "models/v3/meshes/pillar" / first["geo"] / first["mesh"] / ("w" * 8) / "T3.msh.h5"
     deep.parent.mkdir(parents=True)
     deep.write_text("x")
     leaf = root / "jobs/1/a01/d/runs/pillar" / first["geo"] / first["mesh"] / first["run"] / "libudf/win64/x"
@@ -217,6 +217,45 @@ def test_path_budget_uses_production_lengths(tmp_path):
     # No production analogue files: every Q6 prediction is unknown, which fails closed.
     assert missing["failed"] and all(name.startswith("Q6:") for name in missing["failed"])
     assert not missing["passed"]
+
+
+def q5_analogs(root):
+    """Q5 production trees the Q6 evaluations mirror: mesh workflow files, solve, checkpoint, extraction."""
+    jobs = {j["id"]: j for j in plan(FIDELITY)}
+    for jid in ("25C", "26C"):
+        j = jobs[jid]
+        mesh = root / "models/q5" / j["mesh_group"] / "meshes/pillar" / j["geo"] / j["mesh"]
+        run = root / "jobs" / jid / "a01/d/runs/pillar" / j["geo"] / j["mesh"] / j["run"]
+        for path in (mesh / "workflow_files/wf.wft", run / "checkpoints/c.cas.h5",
+                     run / "post/reports/validation_membrane.json"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x")
+    return max(len(str(p)) for p in root.rglob("*"))
+
+
+def test_q6_and_smoke_roots_fit_the_production_path_budget(tmp_path):
+    """The Windows preflight measured 256 > 254 under vrec_20261216_q6; the short roots fit."""
+    root, queue, state = make_production(tmp_path)
+    budget = q5_analogs(root)
+    roots = {"Q6": tmp_path / Q6_RECOVERY_CAMPAIGN, "Q6S": tmp_path / Q6_SMOKE_CAMPAIGN}
+    result = recovery.path_budget(root, state, FIDELITY, roots)
+    assert result["production_longest_path"] == budget
+    assert result["passed"], result
+    stages = {c["stage"]: c for c in result["checks"]}
+    assert set(stages) == {f"{r}:{f}:{k}" for r in ("Q6", "Q6S") for f in ("HF", "LF") for k in ("mesh", "leaf")}
+    for name, c in stages.items():
+        assert c["enforced"] and c["ok"] and c["predicted"] <= budget
+        assert c["recovery"].startswith(str(roots[name.split(":")[0]]))
+        assert set(c["subtrees"]) == ({"workflow_files"} if name.endswith("mesh") else {"checkpoints", "post"})
+        assert max(c["subtrees"].values()) == c["predicted"]
+    assert "bo/28/e/0000000000000000/a01" in Path(stages["Q6:HF:mesh"]["recovery"]).as_posix()
+    assert "bo/29/e/0000000000000000/a01" in Path(stages["Q6S:LF:leaf"]["recovery"]).as_posix()
+    # The previous root names exceed the same budget: the check is enforced, not relaxed.
+    old = recovery.path_budget(root, state, FIDELITY, {"Q6": tmp_path / "vrec_20261216_q6",
+                                                       "Q6S": tmp_path / "vrec_20261216_q6s"})
+    assert not old["passed"] and old["failed"]
+    assert all(c["predicted"] - stages[c["stage"]]["predicted"] == len("vrec_20261216_q6") - len(Q6_RECOVERY_CAMPAIGN)
+               for c in old["checks"] if c["stage"].startswith("Q6:"))
 
 
 def test_q6_leaf_bounds():
@@ -328,8 +367,13 @@ def test_combine_merges_production_and_recovery_without_touching_production(tmp_
     assert before == {p: p.read_bytes() for p in production.rglob("*") if p.is_file()}
 
 
+# Longest path below tmp_path: src/<smoke root>/bo/29/e/<token>/a01/runs/.../<geo>_<run>_final.cas.h5
+Q6_SMOKE_TREE = 167
+
+
 def test_q6_smoke_uses_its_own_root(tmp_path, scripts, monkeypatch):
     orchestrator = scripts["orchestrator"]
+    require_path_room(tmp_path, Q6_SMOKE_TREE)
     source = tmp_path / "src"
     for point in grid_points():
         write_cad(source, *point)
@@ -342,7 +386,8 @@ def test_q6_smoke_uses_its_own_root(tmp_path, scripts, monkeypatch):
     monkeypatch.setattr(scripts["job_queue"], "_run_with_timeout", children)
     args = orchestrator.parser().parse_args(["smoke-q6"])
     assert orchestrator.smoke_q6(source, "LF", args) == 0
-    assert all(Path(c[1]).is_relative_to(source / "vrec_20261216_q6s") for c in children.calls)
+    assert all(Path(c[1]).is_relative_to(source / Q6_SMOKE_CAMPAIGN) for c in children.calls)
     assert not (source / Q6_RECOVERY_CAMPAIGN).exists()
     with pytest.raises(Blocked, match="unused"):
         orchestrator.smoke_q6(source, "LF", args)
+    check_path_room(tmp_path, Q6_SMOKE_TREE)
