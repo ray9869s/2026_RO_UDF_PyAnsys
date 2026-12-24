@@ -34,6 +34,10 @@ from ro.solve_checkpoint import latest_checkpoint
 from ro.solver_common import make_base_case_name, sha256_file
 from ro.udf_patch import patch_case_udf
 from ro.validation_analysis import bo_report, response
+from ro.validation_search import (
+    ControllerError, SearchIncomplete, absorbed_exception, absorbed_fault_class, fault_class, guard_drivers,
+    search_integrity,
+)
 from ro.validation_campaign import (
     BASE, BO_REFERENCE, FINE, HF_SECONDS, INIT_SOURCE_VELOCITIES, PRESSURE, STANDARD, TRAVEL_HEAD, UDF, UDF_SHA,
     Blocked, DiskBlocked, Unavailable, acceptance, atomic_json, contained,
@@ -42,6 +46,19 @@ from ro.validation_campaign import (
 
 REPO = Path(__file__).resolve().parents[2]
 GIB = 1024**3
+# Operator-shell settings that must never reach a validation child process.
+CHILD_ENV_DROP = ("PYFLUENT_SKIP_VALIDATION", "PYFLUENT_RUN_CONFIG", "PYFLUENT_RUN_OVERRIDES",
+                  "PYFLUENT_POST_CONFIG", "PYFLUENT_POST_OVERRIDES", "RO_PROCESS_SCAN",
+                  "RO_VALIDATION_MEMBRANE", "RO_DISCOVERY_CONSOLE", "RO_DISCOVERY_LOG", RECOVERY_ENV)
+
+
+def child_env(env, data_root):
+    """Copy of ``env`` bound to ``data_root`` without operator overrides."""
+    result = dict(env if env is not None else os.environ)
+    for var in CHILD_ENV_DROP:
+        result.pop(var, None)
+    result["RO_DATA_ROOT"] = Path(data_root).as_posix()
+    return result
 
 
 def evaluation_token(point, fidelity):
@@ -193,6 +210,7 @@ class Worker:
         self.smoke = smoke
         self.retry_incomplete = retry_incomplete
         self.q5_sources = None
+        self.recovery_cad = None
         self.journal = self.attempt / "phases.json"
         self.phases = read_object(self.journal)
 
@@ -279,6 +297,11 @@ class Worker:
         meta = g / f"{geo}_meta.json"
         if job.get("dimensions"):
             dp, h, df = job["dimensions"]
+            sealed = None if self.recovery_cad is None else self.recovery_cad.get(geo)
+            if self.recovery_cad is not None and (sealed or {}).get("decision") not in ("reuse", "generate"):
+                raise Blocked(f"No sealed Q1 CAD decision for {geo}.")
+            if sealed and sealed["decision"] == "reuse":
+                self.phase("stage_cad", lambda: self.stage_cad(sealed, g))
             if not (pmdb.is_file() and meta.is_file()):
                 n = mfbo_pillar_n_active(geo)
                 self.phase("cad", lambda: self.launch(
@@ -298,6 +321,17 @@ class Worker:
             mesh_study_case.require_passed_parity(cad_root, geo)
             self.copy(src, pmdb)
         return g
+
+    def stage_cad(self, sealed, geometry):
+        """Copy a sealed, independently generated CAD and verify it at both ends."""
+        origin = historical_path(self.sources, Path(sealed["source"]))
+        hashes = sealed["hashes"]
+        if q5_recovery.cad_hashes(origin, self.job, require_timing=False) != hashes:
+            raise Blocked(f"Sealed Q1 CAD evidence changed: {origin}")
+        for name, digest in hashes.items():
+            self.copy(origin / name, self.safe(geometry / name), expected=digest)
+        if q5_recovery.cad_hashes(geometry, self.job, require_timing=False) != hashes:
+            raise Blocked(f"Staged Q1 CAD differs from the sealed evidence: {geometry}")
 
     def v3_templates(self, job, registry=None):
         geo = job["geo"]
@@ -369,6 +403,16 @@ class Worker:
             raise Unavailable(f"Historical source changed after the plan was sealed: {source}")
         family, geo, mesh, run = source.parts[-4:]
         local_g, local_mesh, local_leaf = paths(self.data, family, geo, mesh, run)
+        prior = read_object(self.safe(self.attempt / "source.json"))
+        if prior:
+            # A finished staging is not copied again. Extraction recompiles the UDF and
+            # rewrites build products such as libudf/**/.sconsign.dblite, so those files
+            # legitimately differ from the source. The final pair must not.
+            if prior.get("source_id") != identity or prior.get("source_sha256") != list(hashes):
+                raise Blocked(f"Staged source evidence names another solution: {self.attempt / 'source.json'}")
+            if source_pair(local_leaf)[2] != hashes:
+                raise Blocked(f"Staged final pair differs from the source: {local_leaf}")
+            return local_leaf, prior
         self.disk(sum(f.stat().st_size for f in files) / GIB + 2)
         for original, digest in zip(files, hashes):
             self.copy(original, local_leaf / original.name, expected=digest)
@@ -590,6 +634,12 @@ class Worker:
                 raise Blocked("Expected 20-iteration smoke and retained checkpoint pair.")
         if self.smoke and not (output["response"]["installed_lmh"] or 0) > 0:
             raise Blocked("Smoke extraction produced no positive installed-area flux.")
+        if self.recovery_cad is not None:
+            sealed = self.recovery_cad[j["geo"]]
+            model_g = paths(self.root / "models" / "v3", j["family"], j["geo"], j["mesh"], j["run"])[0]
+            output["cad_provenance"] = sealed
+            for name in (f"{j['geo']}.pmdb", f"{j['geo']}_meta.json"):
+                output["artifacts"][str(self.safe(model_g / name))] = sha256_file(model_g / name)
         cleanup = release_after_pass(leaf, j["geo"], j["run"], keep=self.smoke)
         if cleanup["errors"]:
             self.log(str(cleanup["errors"]))
@@ -786,14 +836,32 @@ class Worker:
         history = journal.get("history", [])
         initial_count = len(config.initial_hf) + (len(config.initial_lf) if j["method"] == "mfbo" else 0)
         summary = bo_report(history, initial_count)
+        integrity = search_integrity(self.receipt_rows(work, history), initial_count=initial_count)
         summary.update(native_summary=result, native_cost_s=result["cumulative_wall_s"],
                        measured_workstation_s=sum(read_object(work / "validation_elapsed.json")["segments_s"]),
                        initial_hf=[asdict(p) for p in config.initial_hf],
-                       initial_lf=[asdict(p) for p in config.initial_lf] if j["method"] == "mfbo" else [])
+                       initial_lf=[asdict(p) for p in config.initial_lf] if j["method"] == "mfbo" else [],
+                       search_integrity=integrity)
         atomic_json(work / "validation_bo_summary.json", summary)
+        if not integrity["completed"]:
+            raise SearchIncomplete(integrity["status"], f"BO {j['id']} is not a completed search: "
+                                   f"{integrity['status']} {json.dumps(integrity['counts'])}")
         return {"bo": summary, "history": str(work / "validation_history.json"),
                 "artifacts": {str(work / f): sha256_file(work / f)
                               for f in ("validation_history.json","validation_bo_summary.json")}}
+
+    def receipt_rows(self, work, history):
+        """Every journal row must match its committed evaluation receipt."""
+        rows = []
+        for event in history:
+            point = bo.PillarPoint(event["d_p_mm"], event["d_h_mm"])
+            receipt = read_object(self.safe(work / "e" / evaluation_token(point, event["fidelity"]) / "result.json"))
+            outcome = receipt.get("outcome", {})
+            if (not receipt or receipt.get("request", {}).get("fidelity") != event["fidelity"]
+                    or any(outcome.get(k) != event.get(k) for k in ("status", "failure_reason", "lmh"))):
+                raise Blocked(f"BO {self.job['id']} journal row {event.get('step')} has no matching receipt.")
+            rows.append({**event, "bound": bool(receipt.get("leaf"))})
+        return rows
 
     def evaluator(self, config, work):
         def evaluate(design, fidelity):
@@ -834,8 +902,8 @@ class Worker:
                     raise Blocked(f"Native extraction or HF fallback is incomplete: {leaf}")
             if actual is None and occupied:
                 prior = read_object(data / "evaluation_request.json")
-                if prior.get("phase") == "evaluating" and not self.retry_incomplete:
-                    raise Blocked(f"Interrupted BO evaluation lacks a terminal receipt: {data}")
+                if prior.get("phase") in ("evaluating", "controller_error") and not self.retry_incomplete:
+                    raise Blocked(f"Interrupted BO evaluation lacks a terminal receipt ({prior.get('phase')}): {data}")
                 data = self.safe(parent / f"a{len(occupied)+1:02d}")
                 g, _, leaf = paths(data, "pillar", geo, mesh, run)
             if actual is None:
@@ -847,32 +915,51 @@ class Worker:
                     raise Blocked(f"Pregenerated BO CAD is unavailable: {historical}")
                 self.copy(pmdb, g / pmdb.name, expected=cad["pmdb_sha256"])
                 self.copy(meta, g / meta.name)
-                atomic_json(data / "evaluation_request.json", {**request, "phase": "evaluating", "started": time.time()})
-                interrupted = []
+                started_request = {**request, "phase": "evaluating", "started": time.time()}
+                atomic_json(data / "evaluation_request.json", started_request)
+                interrupted, faults = [], []
 
                 def guarded_run(*args, **kwargs):
                     try:
                         self.disk(4)
-                        job_queue.require_no_live_fluent(f"BO {j['id']} {token}")
+                        job_queue.require_no_live_fluent(f"BO {self.job['id']} {token}")
                     except (Blocked, job_queue.QueueError) as exc:
                         interrupted.append(exc)
                         raise
                     argv, = args
                     kwargs.pop("check", None)
+                    kwargs["env"] = child_env(kwargs.get("env"), data)
                     started = time.perf_counter()
+                    code, timed_out = None, False
                     try:
                         code, timed_out = job_queue._run_with_timeout(argv, timeout_s=None, **kwargs)
                         return subprocess.CompletedProcess(argv, code if not timed_out else 75)
                     finally:
-                        external_stage_execution.append({"script": Path(argv[1]).name,
+                        external_stage_execution.append({"script": Path(argv[1]).name, "returncode": code,
                                                          "controller_wall_s": time.perf_counter()-started})
                         atomic_json(data / "external_stage_execution.json", external_stage_execution)
 
-                drivers = make_drivers(data, runner=guarded_run)
-                actual = bo.LiveEvaluator(data, config.fidelity_settings, BASE, config.d_f_mm, drivers,
-                                          geometry=bo.GEOMETRY_PREGENERATED)(design, fidelity)
+                drivers = guard_drivers(make_drivers(data, runner=guarded_run), faults)
+                try:
+                    actual = bo.LiveEvaluator(data, config.fidelity_settings, BASE, config.d_f_mm, drivers,
+                                              geometry=bo.GEOMETRY_PREGENERATED)(design, fidelity)
+                except bo.InfrastructureUnavailable as exc:
+                    # The native backoff calls this evaluator again; that call opens a new attempt.
+                    atomic_json(data / "evaluation_request.json", {**started_request, "phase": "infrastructure_retry",
+                                "error": str(exc), "ended": time.time()})
+                    raise
                 if interrupted:
                     raise interrupted[0]
+                absorbed = absorbed_exception(actual.status, actual.failure_reason, actual.failure_class)
+                if faults or absorbed:
+                    kind = fault_class(faults[0]) if faults else absorbed_fault_class(absorbed)
+                    reason = f"{type(faults[0]).__name__}: {faults[0]}" if faults else actual.failure_reason
+                    atomic_json(data / "evaluation_request.json", {**started_request, "phase": "controller_error",
+                                "failure_class": kind, "error": reason, "ended": time.time()})
+                    message = f"BO {self.job['id']} {token} {fidelity} was not a CFD result ({kind}): {reason}"
+                    if kind == "infrastructure":
+                        raise Blocked(message) from (faults[0] if faults else None)
+                    raise ControllerError(message) from (faults[0] if faults else None)
             if actual.reused_existing:
                 raise Blocked(f"Unexpected evaluation reuse: {leaf}")
             bound_leaf, hashes, measurements = None, None, {}
@@ -884,9 +971,17 @@ class Worker:
                                                             continuity_final=m.get("continuity_final"))
             if actual.status not in bo._FAILURE and actual.measured_wall_s() is None:
                 raise Blocked(f"Native evaluation timing evidence is incomplete: {leaf}")
+            stages = json.loads((data / "external_stage_execution.json").read_text(encoding="utf-8")) \
+                if (data / "external_stage_execution.json").is_file() else []
+            fresh = {e.get("script") for e in stages if e.get("returncode") == 0}
+            if actual.status == bo.STATUS_VALID and (
+                    bound_leaf is None or not {"mesh_mfbo_case.py", "solve_mfbo_case.py"} <= fresh):
+                raise Blocked(f"Valid BO evaluation lacks bound reports or fresh mesh/solve evidence: {leaf}")
             atomic_json(record, {"request": request, "outcome": asdict(actual), "leaf": bound_leaf, "hashes": hashes,
-                                 "common_v3_diagnostic": measurements,
+                                 "common_v3_diagnostic": measurements, "stage_execution": stages,
                                  "controller_stage_execution": str(data / "external_stage_execution.json")})
+            atomic_json(data / "evaluation_request.json", {**read_object(data / "evaluation_request.json"),
+                        "phase": "recorded", "ended": time.time()})
             return actual
         return evaluate
 

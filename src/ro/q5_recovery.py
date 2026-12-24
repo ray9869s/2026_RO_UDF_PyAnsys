@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 
 from ro import pillar_cad
-from ro.geometry_registry import pillar_registry_entry
+from ro.geometry_registry import mfbo_pillar_n_active, pillar_registry_entry
 from ro.q5_transcript import workflow_paths
 from ro.solver_common import require_u_mean_profile_identity, sha256_file
 from ro.validation_analysis import factorial
@@ -35,18 +35,23 @@ def cad_directory(source, job):
                            / "geometries/pillar" / job["geo"])
 
 
-def cad_hashes(directory, job):
-    """Check the generator's exact inputs, derived layout, labels and original timing."""
+def cad_hashes(directory, job, *, require_timing=True):
+    """Check the generator's exact inputs, derived layout, labels and original timing.
+
+    Q1 jobs carry no fidelity level; their active-cell count is the one the
+    geometry id encodes. Q1 reuse may lack a timing record (``require_timing``).
+    """
     geo = job["geo"]
     dp, dh, df = map(float, job["dimensions"])
-    n = job["level"]["n_active"]
+    n = (job.get("level") or {}).get("n_active") or mfbo_pillar_n_active(geo)
     pmdb, meta, timing = [contained(directory, directory / (geo + suffix))
                           for suffix in (".pmdb", "_meta.json", "_generate_wall_time.json")]
-    for path in (pmdb, meta, timing):
-        if not path.is_file() or not path.stat().st_size:
-            raise Blocked(f"Missing Q5 CAD or measured generation record: {path}")
+    files = (pmdb, meta, timing) if require_timing or timing.exists() else (pmdb, meta)
+    for path in files:
+        if not path.is_file() or not path.stat().st_size or path.resolve() != path:
+            raise Blocked(f"Missing CAD or measured generation record: {path}")
     info = read_object(meta)
-    hashes = {p.name: sha256_file(p) for p in (pmdb, meta, timing)}
+    hashes = {p.name: sha256_file(p) for p in files}
     mm = pillar_cad.MM_TO_M
     layout = pillar_cad._layout_from_config(df * mm, n_active=n)
     nodes = pillar_cad._nodes(layout)
@@ -59,9 +64,9 @@ def cad_hashes(directory, job):
                    y_m=[layout["y_min"], layout["y_max"]], z_m=[layout["z_min"], layout["z_max"]],
                    filament_line_count=len(pillar_cad._filament_lines(nodes, layout)))
     counts = info.get("face_counts", {})
-    seconds = number(read_object(timing).get("generate_wall_time_s"))
+    seconds = number(read_object(timing).get("generate_wall_time_s")) if timing in files else 1.0
     if (info.get("geo_id") != geo or info.get("pmdb_sha256") != hashes[pmdb.name]
-            or info.get("inputs") != dict(geo_id=geo, d_p_mm=dp, d_h_mm=dh, d_f_mm=df, n_active=n)
+            or info.get("inputs") != pillar_cad._meta_inputs(d_p_mm=dp, d_h_mm=dh, d_f_mm=df, geo_id=geo, n_active=n)
             or info.get("derived") != derived or info.get("node_count") != len(nodes)
             or info.get("registry") != pillar_registry_entry(geo, dp*mm, dh*mm, df*mm, n)
             or set(counts) != set(pillar_cad._required_labels(dh*mm))
