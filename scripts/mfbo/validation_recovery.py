@@ -133,7 +133,9 @@ def evidence(root, source, fidelity):
     budget = recovery.path_budget(production, state, fidelity,
                                   stage_roots(root) | {"Q6S": source / Q6_SMOKE_CAMPAIGN})
     estimate = recovery.estimates(production, state, receipts(production, state))
-    return dict(production_root=str(production), production_fingerprint=key, roster=roster,
+    # ``production_roster_status`` is the production record of each recovered job.
+    # The sealed plan's ``roster`` is the ordered list of recovered job ids.
+    return dict(production_root=str(production), production_fingerprint=key, production_roster_status=roster,
                 superseded_production_q6=recovery.q6_production_evidence(production, state),
                 production_snapshot=recovery.production_snapshot(production, state),
                 path_budget=budget, estimates=estimate)
@@ -153,7 +155,7 @@ def preflight(root, source, fidelity, args, *, quiet=False):
                 preferred_free_gib=args.preferred_free_gib,
                 passes=free - args.reserve_gib >= upper and free >= args.preferred_free_gib)
     if not quiet:
-        print("RECOVERY_ROSTER", json.dumps(found["roster"], ensure_ascii=False))
+        print("RECOVERY_ROSTER", json.dumps(found["production_roster_status"], ensure_ascii=False))
         print("SUPERSEDED_Q6", json.dumps(found["superseded_production_q6"]))
         print("PATH_BUDGET", json.dumps(found["path_budget"]))
         print("ESTIMATES", json.dumps(found["estimates"]))
@@ -180,19 +182,43 @@ def record(root, stage, **fields):
     atomic_json(progress_path(root), data)
 
 
-def run(root, source, fidelity, args):
+SEALED_FIELDS = ("git_head", "production_fingerprint", "production_snapshot", "q1_cad_root",
+                 "superseded_production_q6", "roster", "stage_roots")
+
+
+def seal(header, found):
+    """One plan object. A field recorded twice is an error, never an override."""
+    overlap = sorted(header.keys() & found.keys())
+    if overlap:
+        raise ValueError(f"Recovery plan fields recorded twice: {overlap}")
+    return {**header, **found}
+
+
+def load_sealed(root, source):
+    """The sealed plan, checked the way ``run`` and ``combine`` use it."""
     sealed = read_object(contained(root, root / "recovery_plan.json"))
     if not sealed:
         raise Blocked("Prepare the recovery first.")
+    missing = [k for k in SEALED_FIELDS if k not in sealed]
+    if missing:
+        raise Blocked(f"Sealed recovery plan lacks {missing}.")
     if sealed["git_head"] != read_git_head(REPO):
         raise Blocked("Workspace revision differs from the sealed recovery plan.")
-    if (args.q1_cad_root or None) not in (None, sealed.get("q1_cad_root")):
-        raise Blocked("--q1-cad-root differs from the sealed recovery plan.")
-    args.q1_cad_root = sealed.get("q1_cad_root")
+    if sealed["roster"] != list(recovery.ROSTER) or \
+            sealed["stage_roots"] != {k: str(v) for k, v in stage_roots(root).items()}:
+        raise Blocked("Sealed recovery roster or stage roots differ from this revision.")
     production, _, state, key = recovery.production(source, stage_cli.queue_fingerprint)
     if key != sealed["production_fingerprint"] or \
             recovery.production_snapshot(production, state) != sealed["production_snapshot"]:
         raise Blocked("The production campaign changed after the recovery plan was sealed.")
+    return sealed
+
+
+def run(root, source, fidelity, args):
+    sealed = load_sealed(root, source)
+    if (args.q1_cad_root or None) not in (None, sealed.get("q1_cad_root")):
+        raise Blocked("--q1-cad-root differs from the sealed recovery plan.")
+    args.q1_cad_root = sealed.get("q1_cad_root")
     roots = stage_roots(root)
     errors = False
     for stage in recovery.STAGES:
@@ -260,6 +286,86 @@ def combine(root, source, fidelity, args):
     return 0
 
 
+QUEUE = "validation.queue.json"
+ORCHESTRATION_UNSTARTED = {"orchestrator.lock"}
+
+
+def audit_prepared(root):
+    """Read-only. Is every existing stage root a queue that was prepared and never run?
+
+    ``prepare`` writes only ``validation.queue.json``. A run adds the state, the
+    locks and ``jobs``/``bo``/``models``/``m``. A root holding anything else, or a
+    plan or progress in the orchestration root, is not retirable.
+    """
+    head = read_git_head(REPO)
+    stages, problems = {}, []
+    for stage in recovery.STAGES:
+        sroot = stage_roots(root)[stage["name"]]
+        row = dict(root=str(sroot))
+        stages[stage["name"]] = row
+        if not sroot.exists() and not sroot.is_symlink():
+            row["verdict"] = "absent"
+            continue
+        found = []
+        if sroot.is_symlink() or not sroot.is_dir() or sroot.resolve() != sroot:
+            found.append("not a plain directory")
+        else:
+            entries = sorted(p.name for p in sroot.iterdir())
+            row["entries"] = entries
+            if entries != [QUEUE] or not (sroot / QUEUE).is_file() or (sroot / QUEUE).is_symlink():
+                found.append(f"holds more than the prepared queue: {entries}")
+            else:
+                queue = read_object(sroot / QUEUE)
+                given = queue.pop("fingerprint", None)
+                row.update(queue_git_head=queue.get("git_head"), queue_sha256=sha256_file(sroot / QUEUE),
+                           queue_created_at=queue.get("created_at"),
+                           jobs=[j.get("id") for j in queue.get("jobs", [])])
+                if not given or stage_cli.queue_fingerprint(queue) != given:
+                    found.append("queue fingerprint does not verify")
+                if queue.get("campaign_id") != stage["campaign"] or row["jobs"] != list(stage["ids"]):
+                    found.append("queue campaign or jobs differ from this stage")
+        if found:
+            row.update(verdict="not_retirable", problems=found)
+            problems += [f"{stage['name']}: {p}" for p in found]
+        else:
+            row["verdict"] = "current" if row["queue_git_head"] == head else "unstarted_other_revision"
+    orchestration = dict(root=str(root), entries=sorted(p.name for p in root.iterdir()) if root.is_dir() else [])
+    extra = sorted(set(orchestration["entries"]) - ORCHESTRATION_UNSTARTED)
+    if extra:
+        problems.append(f"orchestration root holds {extra}: a sealed plan or a run exists")
+    stale = [name for name, row in stages.items() if row["verdict"] == "unstarted_other_revision"]
+    return dict(git_head=head, stages=stages, orchestration=orchestration, problems=problems,
+                stale=stale, retirable=bool(stale) and not problems)
+
+
+def retire_prepared(root, source, args):
+    """Move unstarted stage roots from another revision aside. Nothing is deleted or edited."""
+    if not args.confirm_retire:
+        raise Blocked("retire-prepared requires --confirm-retire after reviewing audit-prepared.")
+    job_queue.require_no_live_fluent("recovery retire-prepared")
+    report = audit_prepared(root)
+    print("RECOVERY_AUDIT", json.dumps(report, ensure_ascii=False))
+    if not report["retirable"]:
+        raise Blocked(f"Nothing safely retirable: stale={report['stale']} problems={report['problems']}")
+    destination = source / f"vr_retired_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+    destination.mkdir()
+    receipt = contained(destination, destination / "retirement.json")
+    moves = {name: dict(source=report["stages"][name]["root"],
+                        destination=str(destination / Path(report["stages"][name]["root"]).name),
+                        queue_sha256=report["stages"][name]["queue_sha256"]) for name in report["stale"]}
+    atomic_json(receipt, dict(created_at=utc_now(), git_head=report["git_head"], audit=report, moves=moves,
+                              phase="moving"))
+    for name, move in moves.items():
+        os.rename(move["source"], move["destination"])
+        if sha256_file(Path(move["destination"]) / QUEUE) != move["queue_sha256"]:
+            raise Blocked(f"Retired queue changed while moving: {move['destination']}")
+        move["moved_at"] = utc_now()
+        atomic_json(receipt, dict(read_object(receipt), moves=moves))
+    atomic_json(receipt, dict(read_object(receipt), phase="moved"))
+    print("RECOVERY_RETIRED", json.dumps(dict(receipt=str(receipt), moves=moves)))
+    return 0
+
+
 def smoke_q6(source, fidelity_name, args):
     """One fresh evaluation of Job 29's first initial design through guarded_run and the real drivers."""
     from mfbo import validation_worker
@@ -291,7 +397,8 @@ def smoke_q6(source, fidelity_name, args):
 
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("command", choices=("plan", "preflight", "prepare", "run", "status", "combine", "smoke-q6"))
+    cli.add_argument("command", choices=("plan", "preflight", "prepare", "run", "status", "combine", "smoke-q6",
+                                         "audit-prepared", "retire-prepared"))
     cli.add_argument("--smoke-fidelity", choices=("LF", "HF"), default="LF")
     cli.add_argument("--root", help=f"Orchestration root (default {DEFAULT_ROOT}). Stage roots are siblings.")
     cli.add_argument("--sources", default=stage_cli.DEFAULT_SOURCE)
@@ -304,6 +411,8 @@ def parser():
     cli.add_argument("--reserve-gib", type=float, default=80, help="Runtime reserve kept before every phase.")
     cli.add_argument("--resume", action="store_true")
     cli.add_argument("--confirm-production", action="store_true")
+    cli.add_argument("--confirm-retire", action="store_true",
+                     help="retire-prepared: move unstarted stage roots of another revision aside.")
     cli.add_argument("--verify-production-artifacts", action="store_true",
                      help="combine: also re-hash production report artifacts and final pairs.")
     return cli
@@ -325,10 +434,13 @@ def main(argv=None):
         return smoke_q6(source, args.smoke_fidelity, args)
     if args.command == "status":
         for stage in recovery.STAGES:
-            jobs = stage_state(stage_roots(root)[stage["name"]]).get("jobs", {})
+            sroot = stage_roots(root)[stage["name"]]
+            jobs = stage_state(sroot).get("jobs", {})
+            # A prepared queue without state has not started: pending, as the stage CLI reports it.
+            default = "pending" if (sroot / QUEUE).is_file() else "not_prepared"
             for jid in stage["ids"]:
                 entry = jobs.get(jid, {})
-                print(stage["name"], jid, entry.get("status", "not_prepared"), entry.get("attempt", ""),
+                print(stage["name"], jid, entry.get("status", default), entry.get("attempt", ""),
                       entry.get("failure_class") or "", entry.get("reason") or "")
         return 0
     if args.command == "preflight":
@@ -354,20 +466,32 @@ def main(argv=None):
                 if existing:
                     if (existing.get("campaign_id") != stage["campaign"]
                             or existing.get("git_head") != read_git_head(REPO)):
-                        raise Blocked(f"Stage {stage['name']} has a queue from another revision: {sroot}")
+                        raise Blocked(f"Stage {stage['name']} has a queue from another revision: {sroot}. "
+                                      "Review audit-prepared; retire-prepared moves unstarted queues aside.")
                     print(f"RECOVERY {stage['name']} already prepared at {sroot}")
                     continue
                 if call_stage(stage_argv(stage, "prepare", args, sroot, "--detailed")):
                     raise Blocked(f"Stage {stage['name']} preparation failed; the earlier stages stay prepared.")
-            atomic_json(plan_file, dict(
+            header = dict(
                 schema_version=1, campaign_id=RECOVERY_CAMPAIGN, production_campaign=CAMPAIGN,
                 created_at=utc_now(), git_head=read_git_head(REPO), source_root=str(source),
                 order=[s["name"] for s in recovery.STAGES], roster=list(recovery.ROSTER),
                 stage_roots={k: str(v) for k, v in stage_roots(root).items()},
                 reserve_gib=args.reserve_gib, preferred_free_gib=args.preferred_free_gib,
-                q1_cad_root=args.q1_cad_root, disk=disk, **found))
+                q1_cad_root=args.q1_cad_root, disk=disk)
+            sealed = seal(header, found)
+            atomic_json(plan_file, sealed)
+            if read_object(plan_file) != json.loads(json.dumps(sealed)):
+                raise Blocked(f"Sealed recovery plan did not read back unchanged: {plan_file}")
+            load_sealed(root, source)
             print(f"RECOVERY_PREPARED {plan_file}")
             return 0
+        if args.command == "audit-prepared":
+            report = audit_prepared(root)
+            print("RECOVERY_AUDIT", json.dumps(report, ensure_ascii=False))
+            return 0 if report["retirable"] else 2
+        if args.command == "retire-prepared":
+            return retire_prepared(root, source, args)
         if args.command == "run":
             if not args.confirm_production:
                 raise Blocked("Recovery launch requires --confirm-production.")
@@ -380,9 +504,14 @@ def main(argv=None):
         return combine(root, source, fidelity, args)
 
 
-if __name__ == "__main__":
+def entry(argv=None):
+    """Console exit code. Anything else, such as a TypeError, keeps its traceback."""
     try:
-        sys.exit(main())
+        return main(argv)
     except (Blocked, Unavailable, OSError, ValueError, job_queue.QueueError) as exc:
         print(f"RECOVERY: {exc}", file=sys.stderr)
-        sys.exit(1)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(entry())

@@ -232,7 +232,7 @@ done
 
 ### Windows pytest
 
-Several recovery tests write synthetic trees as deep as the real ones. The deepest is 181 characters below `tmp_path`. The default Windows `tmp_path` (`C:\Users\<user>\AppData\Local\Temp\pytest-of-<user>\pytest-N\<test>`, about 95 characters) then exceeds MAX_PATH (WinError 3). Those tests fail up front and name the cause. Run the suite with a short basetemp that does not exist yet; pytest deletes an existing `--basetemp` directory.
+Several recovery tests write synthetic trees as deep as the real ones. The deepest is 183 characters below `tmp_path` (the orchestrator end-to-end test). The default Windows `tmp_path` (`C:\Users\<user>\AppData\Local\Temp\pytest-of-<user>\pytest-N\<test>`, about 95 characters) then exceeds MAX_PATH (WinError 3). Those tests fail up front and name the cause. Run the suite with a short basetemp that does not exist yet; pytest deletes an existing `--basetemp` directory.
 
 ```bash
 mkdir -p /c/pt && BT=C:/pt/$(date -u +%m%d%H%M%S) && [ ! -e "$BT" ] && python -m pytest -q -p no:cacheprovider --basetemp="$BT"
@@ -255,4 +255,21 @@ python -B scripts/mfbo/validation_recovery.py status
 python -B scripts/mfbo/validation_recovery.py combine
 ```
 
-`prepare` seals the plan (git revision, production fingerprint, a size/mtime snapshot of the 16 production job trees and Q6 BO trees, estimates). It then prepares each stage queue in order. Re-running it skips stages already prepared at the same revision. `run` skips completed stages. Failed or blocked jobs are recorded and the next stage continues. The orchestrator stops if a stage leaves pending, running or interrupted jobs, records a `disk` or `infrastructure` failure, or exits 1. A `STOP` file in the orchestration root has the same effect. Add `--resume` only after checking the host, as for a single stage. `combine` refuses if the production snapshot changed. It runs `combine-q5` when both Q5 jobs completed and merges the 71 production records with the 16 recovered ones into `validation_summary.csv`, `validation_comparisons.json` and `recovery_provenance.json`. The production Q6 records are listed as superseded and never used.
+`prepare` prepares each stage queue in order, then writes the sealed plan `recovery_plan.json`. The plan holds the git revision, production fingerprint, a size/mtime snapshot of the 16 production job trees and Q6 BO trees, path budget, disk check and estimates. `roster` is the ordered list of the 16 recovered job ids. `production_roster_status` is each job's production record (status, attempt, reason, result). A field recorded twice is refused. The plan is read back and checked as `run` will check it before `RECOVERY_PREPARED` is printed. Re-running `prepare` skips stages already prepared at the same revision. A stage queue from another revision is refused; see below. `run` skips completed stages. Failed or blocked jobs are recorded and the next stage continues. The orchestrator stops if a stage leaves pending, running or interrupted jobs, records a `disk` or `infrastructure` failure, or exits 1. A `STOP` file in the orchestration root has the same effect. Add `--resume` only after checking the host, as for a single stage. A stage job left `running` (crash) or `interrupted` (Ctrl+C) is not continued without `--resume`. `status` shows `pending` for a prepared stage that has not started and `not_prepared` when it has no queue. `combine` refuses if the production snapshot changed. It runs `combine-q5` when both Q5 jobs completed and merges the 71 production records with the 16 recovered ones into `validation_summary.csv`, `validation_comparisons.json` and `recovery_provenance.json`. The production Q6 records are listed as superseded and never used.
+
+### Preparation that stopped before the sealed plan
+
+At `bc8fc8b`, `prepare` wrote all five stage queues and then failed while building the plan (`TypeError: dict() got multiple values for keyword argument 'roster'`). No plan was written, so `run` cannot start. Under a later revision those queues are refused as being from another revision. Their `git_head` is never edited and the check is never relaxed. Instead, move unstarted queues aside:
+
+```bash
+python -B scripts/mfbo/validation_recovery.py status            # all 16: pending
+python -B scripts/mfbo/validation_recovery.py audit-prepared    # read-only; exit 0 only when retirable
+python -B scripts/mfbo/validation_recovery.py retire-prepared --confirm-retire
+python -B scripts/mfbo/validation_recovery.py prepare
+```
+
+`audit-prepared` accepts a stage root only if it is a plain directory holding exactly `validation.queue.json`. That queue's fingerprint must verify and its campaign and job ids must match the stage. A run would have added `validation.state.json`, the locks, `lock_owner.json` and `jobs`/`bo`/`models`/`m`. The orchestration root may hold only `orchestrator.lock`. A `recovery_plan.json` or `recovery_progress.json` there makes the audit fail.
+
+`retire-prepared` repeats the audit under the orchestrator lock. It renames only the stage roots from another revision into a new `C:/ro_data_mfbo/vr_retired_<UTC>/` and writes `retirement.json` (audit, moves, queue SHA-256). Nothing is deleted or edited. The production root, the smoke roots (`vr6s`, `vr6l`, `vr6h`) and the orchestration root stay where they are.
+
+`tests/test_validation_recovery_e2e.py` drives `main()` on one synthetic workspace through plan, preflight, prepare, the reloaded plan, run, status, an interruption in Q5 and in a Q6 search, refusal without `--resume`, resume and combine. Only the Windows host, Discovery and Fluent are replaced. It also covers the audit and retirement of a partial preparation from another revision.

@@ -273,7 +273,9 @@ def test_orchestrator_runs_stages_in_order_and_stops_on_incomplete(tmp_path, scr
     snapshot = recovery.production_snapshot(production, state)
     atomic_json(root / "recovery_plan.json", dict(git_head=orchestrator.read_git_head(REPO),
                 production_fingerprint=read_object(production / "validation.state.json")["fingerprint"],
-                production_snapshot=snapshot, q1_cad_root=None))
+                production_snapshot=snapshot, q1_cad_root=None, superseded_production_q6={},
+                roster=list(recovery.ROSTER),
+                stage_roots={k: str(v) for k, v in orchestrator.stage_roots(root).items()}))
     calls = []
 
     def fake_stage(argv):

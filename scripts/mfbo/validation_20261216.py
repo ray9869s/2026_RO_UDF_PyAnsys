@@ -592,7 +592,8 @@ def run_queue(root, source, queue, args, *, smoke=False):
             if entry["status"] == "blocked" and not args.resume:
                 errors = True
                 continue
-            if entry["status"] == "running":
+            # A crash leaves "running"; Ctrl+C records "interrupted". Both need an explicit --resume.
+            if entry["status"] in ("running", "interrupted"):
                 entry["status"] = "interrupted"
                 atomic_json(state_file, state)
                 if not args.resume:
@@ -836,9 +837,14 @@ def main(argv=None):
     return run_queue(root, source, queue, args)
 
 
-if __name__ == "__main__":
+def entry(argv=None):
+    """Console exit code, as the recovery orchestrator sees it from the child process."""
     try:
-        sys.exit(main())
+        return main(argv)
     except (Blocked, Unavailable, OSError, ValueError, job_queue.QueueError) as exc:
         print(f"VALIDATION: {exc}", file=sys.stderr)
-        sys.exit(1)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(entry())
