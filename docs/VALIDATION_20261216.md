@@ -196,3 +196,55 @@ When the runner is idle, regenerate only validation tables using:
 ```bash
 python -B scripts/mfbo/validation_20261216.py summarize
 ```
+
+## Unattended recovery of the 16 unfinished jobs
+
+`scripts/mfbo/validation_recovery.py` runs the five recovery stages in order. Each stage runs in its own child process (`validation_20261216.py <command> --<stage>-recovery`). The child inherits the console, which Discovery needs. The production root `C:/ro_data_mfbo/validation_20261216` and every historical source stay read-only.
+
+| Order | Stage | Jobs | Stage root under `C:/ro_data_mfbo` | Work |
+|---|---|---|---|---|
+| 1 | Q1 | 2–8 | `vrec_20261216_q1` | Verified recovered CAD (or fresh Discovery CAD), fresh v3 mesh, fresh solve and extraction |
+| 2 | Q3 | 17A, 17B | `validation_20261216_init_recovery` | Unchanged `--init-recovery`: fresh 0.20 m/s solves initialised from the 0.15 / 0.25 m/s finals |
+| 3 | Q5 | 25, 26B | `validation_20261216_q5_recovery` | Unchanged `--q5-recovery`: one shared A+1/B−1 mesh and two native solves |
+| 4 | R01 | R01 | `vrec_20261216_r01` | Extraction only from the hash-verified historical D0817_a30 `u0p2_p6M` final |
+| 5 | Q6 | 28–31 | `vrec_20261216_q6` | Four fresh searches with empty histories |
+
+The orchestration root `validation_20261216_recovery` holds `recovery_plan.json`, `recovery_progress.json`, `orchestrator.lock` and, after `combine`, the merged summary. New stage-root names are no longer than the production root name. Their derived Fluent paths therefore stay within the lengths production already wrote. Preflight checks this against the longest existing production path (`PATH_BUDGET`).
+
+**Q6 root cause.** At `c89319f`, `guarded_run` inside `Worker.evaluator` referred to `j`, which is local to `search()`. The NameError fired before the first child launch. `_ensure_mesh` re-raises any non-`DriverFailed` exception, and `LiveEvaluator` recorded it as `execution_failed` with zero charged time. Each search then finished its initial plan in seconds and was marked completed. The fix uses `self.job["id"]`. Driver calls are now wrapped. Any exception other than a child-stage `DriverFailed` (and any `LiveEvaluator` reason formatted as `<Exception>: ...`) stops the search as `controller_error` (failed) or `infrastructure` (blocked). It never becomes a CFD result. The evaluation request records `phase=controller_error` and no receipt is written. A completed search also needs every journal row to match its receipt, the full initial plan, and at least one valid CFD observation with bound reports. Otherwise the job fails with `failure_class` set to `no_evaluation`, `controller_error`, `initialization_incomplete`, `no_cfd_observation` or `no_valid_cfd_observation`. `no_feasible_design` is a legitimate completion. A valid evaluation also needs fresh `mesh_mfbo_case.py` and `solve_mfbo_case.py` exits in its receipt. Child environments drop operator overrides (`PYFLUENT_RUN_CONFIG`, `RO_PROCESS_SCAN`, ...). The MFBO algorithm, acquisition, the 0.54 cost ratio, the 1723.0332789999884 s HF reference, the 11 h expected-cost stop and the 24.3895015837008 LMH target are unchanged (`verify_bo_reference`).
+
+**R01 root cause.** The post-reboot resume re-staged the source into the same attempt. Extraction had already rebuilt `libudf/win64/3ddp_host/.sconsign.dblite`, so the strict copy comparison refused. A finished staging (`source.json` present) is now not copied again. Only its final pair is re-hashed against the source.
+
+**Q1 CAD.** Preflight inspects `<q1-cad-root>/geometries/pillar/<geo>` (default: the production `models/v3`). `--q1-cad-root` selects another root inside `C:/ro_data_mfbo`. A design is `reuse` only when its PMDB hash, the exact decimal inputs (`pillar_cad._meta_inputs` of the queue's dimension strings), the derived layout, registry and face labels all match. A design with no CAD is `generate`. Any other state is `mismatch` and blocks preparation. Reused CAD is copied with its hashes and checked again at the destination. Its provenance is stored in the result.
+
+### Read-only checks on Windows
+
+```bash
+cd /c/pyfluent
+python -B scripts/mfbo/validation_recovery.py plan
+python -B scripts/mfbo/validation_recovery.py preflight
+for flag in --q1-recovery --init-recovery --q5-recovery --r01-recovery --q6-recovery; do
+  python -B scripts/mfbo/validation_20261216.py preflight $flag --detailed --reserve-gib 80 --preferred-free-gib 100
+done
+```
+
+`preflight` checks the production queue fingerprint and that its revision is `c89319f`. It requires that no production job is still running or pending, and that none of the 16 jobs except Q6 has a completed receipt. It reports the superseded Q6 evidence, the path budget, measured estimates and the disk check. It then runs each stage's own preflight. Use `--q1-cad-root` when the recovered Q1 CAD is outside the production `models/v3`.
+
+### Minimal Q6 driver smoke
+
+```bash
+python -B scripts/mfbo/validation_recovery.py smoke-q6 --smoke-fidelity LF
+```
+
+One LF evaluation of Job 29's first initial design runs in `vrec_20261216_q6s`. It goes through `guarded_run`, `mesh_mfbo_case.py` and `solve_mfbo_case.py`, then writes the receipt and the common v3 diagnostic. Expect `Q6_SMOKE` with `status=valid`, two stages with `returncode` 0 and a bound `leaf`. The searches never read this root. Move it aside before any second smoke.
+
+### Prepare, run, monitor, combine
+
+```bash
+python -B scripts/mfbo/validation_recovery.py prepare
+python -B scripts/mfbo/validation_recovery.py run --confirm-production
+python -B scripts/mfbo/validation_recovery.py status
+python -B scripts/mfbo/validation_recovery.py combine
+```
+
+`prepare` seals the plan (git revision, production fingerprint, a size/mtime snapshot of the 16 production job trees and Q6 BO trees, estimates). It then prepares each stage queue in order. Re-running it skips stages already prepared at the same revision. `run` skips completed stages. Failed or blocked jobs are recorded and the next stage continues. The orchestrator stops if a stage leaves pending, running or interrupted jobs, records a `disk` or `infrastructure` failure, or exits 1. A `STOP` file in the orchestration root has the same effect. Add `--resume` only after checking the host, as for a single stage. `combine` refuses if the production snapshot changed. It runs `combine-q5` when both Q5 jobs completed and merges the 71 production records with the 16 recovered ones into `validation_summary.csv`, `validation_comparisons.json` and `recovery_provenance.json`. The production Q6 records are listed as superseded and never used.

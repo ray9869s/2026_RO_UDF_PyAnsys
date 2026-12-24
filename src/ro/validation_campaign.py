@@ -22,6 +22,18 @@ from ro.solver_common import make_base_case_name, sha256_file
 CAMPAIGN = "validation_20261216"
 INIT_RECOVERY_CAMPAIGN = "validation_20261216_init_recovery"
 Q5_RECOVERY_CAMPAIGN = "validation_20261216_q5_recovery"
+# The recovery orchestration root holds plans, progress and combined summaries only.
+RECOVERY_CAMPAIGN = "validation_20261216_recovery"
+# Stage roots that run Fluent stay no longer than the production root name, so
+# derived Fluent paths never exceed lengths the production campaign produced.
+Q1_RECOVERY_CAMPAIGN = "vrec_20261216_q1"
+R01_RECOVERY_CAMPAIGN = "vrec_20261216_r01"
+Q6_RECOVERY_CAMPAIGN = "vrec_20261216_q6"
+# One throwaway evaluation through the real BO driver path. Never read by the searches.
+Q6_SMOKE_CAMPAIGN = "vrec_20261216_q6s"
+NEW_RECOVERY_CAMPAIGNS = (Q1_RECOVERY_CAMPAIGN, R01_RECOVERY_CAMPAIGN, Q6_RECOVERY_CAMPAIGN, RECOVERY_CAMPAIGN,
+                          Q6_SMOKE_CAMPAIGN)
+ALL_CAMPAIGNS = (CAMPAIGN, INIT_RECOVERY_CAMPAIGN, Q5_RECOVERY_CAMPAIGN, *NEW_RECOVERY_CAMPAIGNS)
 STANDARD = "max035_min006_cpg5_bl4_peel2_y1h020_bms034"
 FINE = STANDARD.removesuffix("034") + "020"
 HF_MESH = "max085_min006_cpg5_bl12s4_peel2"
@@ -114,6 +126,10 @@ def workspace(path, *, campaign=CAMPAIGN):
         p.name.casefold() in (CAMPAIGN, INIT_RECOVERY_CAMPAIGN, Q5_RECOVERY_CAMPAIGN) for p in resolved.parents
     ):
         raise ValueError(f"Q5 recovery root overlaps another validation campaign: {resolved}")
+    if campaign in NEW_RECOVERY_CAMPAIGNS and any(
+        p.name.casefold() in {name.casefold() for name in ALL_CAMPAIGNS} for p in resolved.parents
+    ):
+        raise ValueError(f"Recovery root overlaps another validation campaign: {resolved}")
     return resolved
 
 

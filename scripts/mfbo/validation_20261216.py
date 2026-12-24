@@ -29,6 +29,7 @@ if str(REPO) not in sys.path:
 
 from mfbo import job_queue
 from ro import q5_recovery
+from ro import validation_recovery as recovery
 from mfbo.validation_worker import Worker, bo_config, disk_check, evaluation_token, verify_bo_reference
 from ro.host_lock import host_lock_path
 from ro.mesh_spec import read_git_head
@@ -38,7 +39,8 @@ from ro.validation_analysis import (
     bo_report, difference, factorial, history_series, interpolate, matched_comparison, ranking, thesis_check,
 )
 from ro.validation_campaign import (
-    CAMPAIGN, FINE, INIT_RECOVERY_CAMPAIGN, INIT_SOURCE_VELOCITIES, Q5_RECOVERY_CAMPAIGN, STANDARD, TARGET, UDF, UDF_SHA,
+    CAMPAIGN, FINE, INIT_RECOVERY_CAMPAIGN, INIT_SOURCE_VELOCITIES, Q1_RECOVERY_CAMPAIGN, Q5_RECOVERY_CAMPAIGN,
+    Q6_RECOVERY_CAMPAIGN, R01_RECOVERY_CAMPAIGN, STANDARD, TARGET, UDF, UDF_SHA,
     Blocked, DiskBlocked, Unavailable, atomic_json,
     benchmark_inventory, contained, inventory_counts, plan, planned_root_text,
     r2_acceptance, read_object, resolved_sources, r4_sources, source_pair, workspace,
@@ -56,10 +58,14 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
 
+RECOVERY_FLAGS = {"q5_recovery": Q5_RECOVERY_CAMPAIGN, "init_recovery": INIT_RECOVERY_CAMPAIGN,
+                  "q1_recovery": Q1_RECOVERY_CAMPAIGN, "r01_recovery": R01_RECOVERY_CAMPAIGN,
+                  "q6_recovery": Q6_RECOVERY_CAMPAIGN}
+NEW_STAGES = {Q1_RECOVERY_CAMPAIGN, R01_RECOVERY_CAMPAIGN, Q6_RECOVERY_CAMPAIGN}
+
+
 def campaign_id(args):
-    if args.q5_recovery:
-        return Q5_RECOVERY_CAMPAIGN
-    return INIT_RECOVERY_CAMPAIGN if args.init_recovery else CAMPAIGN
+    return next((campaign for flag, campaign in RECOVERY_FLAGS.items() if getattr(args, flag, False)), CAMPAIGN)
 
 
 def host_only(args):
@@ -69,9 +75,7 @@ def host_only(args):
     os.environ["PYFLUENT_PROJECT_ROOT"] = str(REPO)
     os.environ.pop("PYFLUENT_SKIP_VALIDATION", None)
     campaign = campaign_id(args)
-    default = DEFAULT_INIT_RECOVERY_ROOT if args.init_recovery else DEFAULT_ROOT
-    if args.q5_recovery:
-        default = f"{DEFAULT_SOURCE}/{campaign}"
+    default = DEFAULT_ROOT if campaign == CAMPAIGN else f"{DEFAULT_SOURCE}/{campaign}"
     root = workspace(args.root or default, campaign=campaign)
     source = Path(args.sources)
     if not source.is_absolute() or source.resolve() != source:
@@ -228,6 +232,68 @@ def preflight_q5(root, source, jobs, fidelity, args):
     return inputs
 
 
+def stage_plan(campaign, fidelity):
+    """WSL-visible roster of one recovery stage."""
+    if campaign == Q1_RECOVERY_CAMPAIGN:
+        return recovery.q1_plan(fidelity)
+    if campaign == Q6_RECOVERY_CAMPAIGN:
+        return recovery.q6_plan(fidelity)
+    if campaign == R01_RECOVERY_CAMPAIGN:
+        return recovery.r01_placeholder(fidelity)
+    if campaign == Q5_RECOVERY_CAMPAIGN:
+        return q5_recovery.recovery_plan(fidelity)
+    return initialization_recovery_plan(fidelity)
+
+
+def stage_inputs(root, source, campaign, fidelity, args):
+    """Read-only evidence for a new recovery stage. Returns (jobs, sealed inputs, problems)."""
+    production, queue, state, key = recovery.production(source, queue_fingerprint)
+    roster = recovery.roster_status(queue, state)
+    stage = recovery.stage_for(campaign)
+    inputs = dict(production_fingerprint=key, production_status={j: roster[j] for j in stage["ids"]})
+    problems = []
+    if campaign == Q1_RECOVERY_CAMPAIGN:
+        jobs = recovery.q1_plan(fidelity)
+        cad_root = Path(args.q1_cad_root) if args.q1_cad_root else production / "models/v3"
+        inputs["q1_cad"] = recovery.inspect_q1_cad(source, jobs, cad_root)
+        problems += [f"Q1 CAD {geo}: {d['reason']}" for geo, d in inputs["q1_cad"].items()
+                     if d["decision"] == "mismatch"]
+    elif campaign == R01_RECOVERY_CAMPAIGN:
+        inputs["r01"] = recovery.inspect_r01(source, queue, state)
+        jobs = [inputs["r01"]["job"]]
+    else:
+        jobs = recovery.q6_plan(fidelity)
+        inputs["bo_reference_functions"] = verify_bo_reference()
+        cad = bo_cad_preflight(source)
+        inputs["bo_cad"] = {k: cad[k] for k in ("required", "verified")}
+        problems += [f"Pregenerated BO CAD missing or changed: {g}" for g in cad["missing_or_mismatched"]]
+        inputs["superseded_production_q6"] = recovery.q6_production_evidence(production, state)
+    budget = recovery.path_budget(production, state, fidelity, {stage["name"]: root})
+    inputs["path_budget"] = budget
+    problems += [f"Path budget exceeded: {name}" for name in budget["failed"]]
+    return jobs, inputs, problems
+
+
+def preflight_stage(root, source, campaign, fidelity, args):
+    from configs import run_config
+
+    job_queue.require_no_live_fluent(f"{campaign} preflight")
+    if (sha256_file(REPO / "udfs" / UDF) != UDF_SHA
+            or os.environ.get("RO_FLUENT_MPI", "intel").casefold() != "intel"
+            or not (REPO / "templates" / run_config.template_case_file_name).is_file()):
+        raise Blocked("Check the production UDF, Intel MPI and the original template case.")
+    parent = next(p for p in (root, *root.parents) if p.is_dir())
+    free = shutil.disk_usage(parent).free / 1024**3
+    jobs, inputs, problems = stage_inputs(root, source, campaign, fidelity, args)
+    print("RECOVERY_PREFLIGHT", json.dumps(dict(campaign=campaign, root=str(root), jobs=[j["id"] for j in jobs],
+          free_gib=free, reserve_gib=args.reserve_gib, preferred_free_gib=args.preferred_free_gib,
+          passes_production_disk_preflight=free >= args.preferred_free_gib, problems=problems, **inputs),
+          ensure_ascii=False))
+    if problems:
+        raise Blocked("; ".join(problems))
+    return jobs, inputs
+
+
 def bo_cad_preflight(source):
     from ro.geometry_registry import format_mfbo_pillar_geo_id
     from ro.mfbo_3d import _valid_grid
@@ -340,10 +406,16 @@ def clean_verified_copy(root, result):
             path.unlink()
 
 
-def summarize(root, queue, state):
+def summarize(root, queue, state, *, results=None, roots=None):
+    """Write the summary CSV/JSON into ``root``.
+
+    The combined recovery summary passes ``results`` read from several roots
+    and ``roots`` naming the root that contains each job's receipts.
+    """
     if not state.get("jobs"):
         state = {"jobs": {j["id"]: {"id": j["id"], "status": "pending"} for j in queue["jobs"]}}
-    results = read_results(root, state)
+    results = read_results(root, state) if results is None else results
+    roots = roots or {}
     inventory = queue["inventory"]
     extracts = {}
     for j in queue["jobs"]:
@@ -426,12 +498,13 @@ def summarize(root, queue, state):
         if j["group"] == "Q6" and r.get("history"):
             from ro.mfbo_3d import PillarPoint
 
-            history_file = contained(root, Path(r["history"]))
+            base = roots.get(jid, root)
+            history_file = contained(base, Path(r["history"]))
             history = read_object(history_file).get("history", [])
             for event in history:
                 point = PillarPoint(event["d_p_mm"], event["d_h_mm"])
                 token = evaluation_token(point, event["fidelity"])
-                path = contained(root, history_file.parent / "e" / token / "result.json")
+                path = contained(base, history_file.parent / "e" / token / "result.json")
                 evaluation = read_object(path)
                 v3_gate = evaluation.get("common_v3_diagnostic", {}).get("convergence_quality")
                 rows.append({"job_id": jid, "group": "Q6", "method": j["method"], "seed": j["seed"],
@@ -537,7 +610,7 @@ def run_queue(root, source, queue, args, *, smoke=False):
                 entry["attempts"].append(old)
             directory = contained(root, root / old["directory"])
             result_path = contained(root, directory / "result.json")
-            entry.update(status="running", attempt=old["attempt"], reason=None)
+            entry.update(status="running", attempt=old["attempt"], reason=None, failure_class=None)
             atomic_json(state_file, state)
             print(f"JOB {j['id']} {j['group']} {old['attempt']} {utc_now()}", flush=True)
             try:
@@ -564,6 +637,8 @@ def run_queue(root, source, queue, args, *, smoke=False):
                                     retry_incomplete=args.new_attempt == j["id"])
                     if queue.get("campaign_id") == Q5_RECOVERY_CAMPAIGN:
                         worker.q5_sources = queue["q5_sources"]
+                    if queue.get("campaign_id") == Q1_RECOVERY_CAMPAIGN:
+                        worker.recovery_cad = queue["recovery_inputs"]["q1_cad"]
                     started = time.time()
                     result = worker.run()
                     result["wall_time_s"] = time.time() - started
@@ -571,12 +646,14 @@ def run_queue(root, source, queue, args, *, smoke=False):
                 clean_verified_copy(root, result)
                 entry.update(status="completed", result=result_path.relative_to(root).as_posix())
             except DiskBlocked as exc:
-                entry.update(status="blocked", reason=str(exc))
+                entry.update(status="blocked", reason=str(exc), failure_class="disk")
                 print(f"BLOCKED {j['id']}: {exc}")
                 errors = True
                 break
             except (Unavailable, Blocked, job_queue.QueueError) as exc:
-                entry.update(status="unavailable" if isinstance(exc, Unavailable) else "blocked", reason=str(exc))
+                entry.update(status="unavailable" if isinstance(exc, Unavailable) else "blocked", reason=str(exc),
+                             failure_class="infrastructure" if isinstance(exc, job_queue.QueueError) else
+                             getattr(exc, "failure_class", None))
                 if isinstance(exc, job_queue.QueueError):
                     errors = True
                     break
@@ -585,7 +662,9 @@ def run_queue(root, source, queue, args, *, smoke=False):
             except (Exception, KeyboardInterrupt) as exc:
                 out_of_space = isinstance(exc, OSError) and (exc.errno == errno.ENOSPC or getattr(exc, "winerror", 0) == 112)
                 entry.update(status="interrupted" if isinstance(exc, KeyboardInterrupt) else
-                             "blocked" if out_of_space else "failed", reason=f"{type(exc).__name__}: {exc}")
+                             "blocked" if out_of_space else "failed", reason=f"{type(exc).__name__}: {exc}",
+                             failure_class="infrastructure" if out_of_space or isinstance(exc, OSError) else
+                             getattr(exc, "failure_class", "controller_error"))
                 with (directory / "errors.log").open("a", encoding="utf-8") as handle:
                     handle.write(traceback.format_exc())
                 errors = True
@@ -612,6 +691,11 @@ def parser():
     recovery = cli.add_mutually_exclusive_group()
     recovery.add_argument("--init-recovery", action="store_true", help="Use a separate queue containing only 17A/17B.")
     recovery.add_argument("--q5-recovery", action="store_true", help="Use a separate queue containing only 25/26B.")
+    recovery.add_argument("--q1-recovery", action="store_true", help="Separate queue for Q1 jobs 2-8.")
+    recovery.add_argument("--r01-recovery", action="store_true", help="Separate extraction-only queue for R01.")
+    recovery.add_argument("--q6-recovery", action="store_true", help="Separate queue for fresh searches 28-31.")
+    cli.add_argument("--q1-cad-root", help="Root holding geometries/pillar/<geo> of the recovered Q1 CAD "
+                     "(default: the production models/v3).")
     cli.add_argument("--sources", default=DEFAULT_SOURCE)
     cli.add_argument("--detailed", action="store_true")
     cli.add_argument("--inspection-log", type=Path, help="Optional operator output for the read-only WSL plan.")
@@ -633,8 +717,8 @@ def main(argv=None):
     if args.command == "combine-q5" and not args.q5_recovery:
         raise ValueError("combine-q5 requires --q5-recovery.")
     if args.command == "plan":
-        if args.init_recovery or args.q5_recovery:
-            jobs = q5_recovery.recovery_plan(fidelity) if args.q5_recovery else initialization_recovery_plan(fidelity)
+        if campaign != CAMPAIGN:
+            jobs = stage_plan(campaign, fidelity)
             display_plan(jobs,
                          planned_root_text().with_name(campaign), detailed=args.detailed, campaign=campaign)
         else:
@@ -650,6 +734,9 @@ def main(argv=None):
         if args.q5_recovery:
             jobs = q5_recovery.recovery_plan(fidelity)
             inputs = preflight_q5(root, source, jobs, fidelity, args)
+            inventory = []
+        elif campaign in NEW_STAGES:
+            jobs, inputs = preflight_stage(root, source, campaign, fidelity, args)
             inventory = []
         elif args.init_recovery:
             jobs = initialization_recovery_plan(fidelity)
@@ -671,6 +758,10 @@ def main(argv=None):
             if root.exists() and any(root.iterdir()):
                 raise Blocked("Q5 recovery requires an unused output root.")
             queue["q5_sources"] = inputs
+        if campaign in NEW_STAGES:
+            if root.exists() and any(root.iterdir()):
+                raise Blocked(f"{campaign} requires an unused output root.")
+            queue["recovery_inputs"] = inputs
         atomic_json(queue_path, dict(queue, fingerprint=queue_fingerprint(queue)))
         display_plan(jobs, root, detailed=args.detailed, campaign=campaign)
         return 0
@@ -700,6 +791,10 @@ def main(argv=None):
         raise Blocked("Unexpected roster in the initialization recovery queue.")
     if args.q5_recovery and queue["jobs"] != q5_recovery.recovery_plan(fidelity):
         raise Blocked("Unexpected Q5 recovery jobs or settings.")
+    if campaign in (Q1_RECOVERY_CAMPAIGN, Q6_RECOVERY_CAMPAIGN) and queue["jobs"] != stage_plan(campaign, fidelity):
+        raise Blocked(f"Unexpected {campaign} jobs or settings.")
+    if campaign == R01_RECOVERY_CAMPAIGN and queue["jobs"] != [queue["recovery_inputs"]["r01"]["job"]]:
+        raise Blocked("Unexpected R01 recovery job.")
     queue["fingerprint"] = given
     state = read_object(contained(root, root / "validation.state.json"))
     if args.command == "combine-q5":
@@ -715,7 +810,7 @@ def main(argv=None):
         for j in queue["jobs"]:
             record = state.get("jobs", {}).get(j["id"], {})
             print(j["id"], j["group"], record.get("status", "pending"), record.get("attempt", ""),
-                  record.get("reason") or "", record.get("result") or "")
+                  record.get("failure_class") or "", record.get("reason") or "", record.get("result") or "")
         return 0
     if args.command == "summarize":
         with runner_lock(root, "summary"):
@@ -725,6 +820,14 @@ def main(argv=None):
         raise Blocked("Production launch requires --confirm-production.")
     if args.q5_recovery and preflight_q5(root, source, queue["jobs"], fidelity, args) != queue["q5_sources"]:
         raise Blocked("Q5 CAD or production evidence changed after preparation.")
+    if campaign in NEW_STAGES:
+        sealed = queue["recovery_inputs"]
+        _, current, problems = stage_inputs(root, source, campaign, fidelity, args)
+        keys = {Q1_RECOVERY_CAMPAIGN: ("production_fingerprint", "q1_cad"),
+                R01_RECOVERY_CAMPAIGN: ("production_fingerprint", "r01"),
+                Q6_RECOVERY_CAMPAIGN: ("production_fingerprint", "bo_reference_functions", "bo_cad")}[campaign]
+        if problems or any(current[k] != sealed[k] for k in keys):
+            raise Blocked(f"{campaign} production evidence changed after preparation: {problems}")
     selected = args.new_attempt or args.retry_job
     if selected and (not args.resume or selected not in {job["id"] for job in queue["jobs"]}):
         raise ValueError("An explicit retry requires --resume and an existing job id.")
