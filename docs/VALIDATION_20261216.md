@@ -334,12 +334,15 @@ Interruption and `--resume` work as in every other queue.
 python -B scripts/mfbo/validation_20261216.py plan --extract-recovery
 python -B scripts/mfbo/validation_20261216.py preflight --extract-recovery --reserve-gib 80 --preferred-free-gib 100
 python -B scripts/mfbo/validation_20261216.py prepare --extract-recovery --reserve-gib 80 --preferred-free-gib 100
+python -B scripts/mfbo/validation_20261216.py run --extract-recovery --confirm-production --only 2 --reserve-gib 80 --preferred-free-gib 100
 python -B scripts/mfbo/validation_20261216.py run --extract-recovery --confirm-production --reserve-gib 80 --preferred-free-gib 100
 python -B scripts/mfbo/validation_20261216.py status --extract-recovery
 python -B scripts/mfbo/validation_20261216.py combine-final --extract-recovery
 ```
 
-`EXTRACT_PREFLIGHT` lists each job's decision and reason, path budget, disk estimate and time estimate. The disk estimate is the largest copied pair, held only during its job. The time estimate is the mean measured extraction time of production analogs.
+`EXTRACT_PREFLIGHT` lists each job's decision and reason, path budget, disk estimate and time estimate. The disk estimate is the largest copied pair, held only during its job. The time estimate is the measured extraction time of the same geometry when one exists. Sources are production receipts, or the source manifest for R01 (the `campaign_v3` D0817_a30 extraction). Otherwise it is the mean of the group's production analogs.
+
+`--only 2` runs Job 2 by itself as the first real extraction; the other jobs stay `pending`. The next `run` verifies Job 2's receipt and does not extract it again. There is no separate smoke: the first job is a production job. `--only` is accepted only with `--extract-recovery`.
 
 **Combine.** `combine-final` checks that production still matches the sealed recovery plan, and that the plan and the stage queues are those `vrx` was prepared from. It takes each of the 87 jobs from exactly one place, in this order:
 
@@ -356,4 +359,4 @@ It writes `validation_summary.csv`, `validation_comparisons.json` and `final_pro
 - the numerical gates;
 - the receipt and its SHA-256.
 
-`tests/test_validation_isolation.py` runs the real report worker entry up to its Fluent launch for every approved leaf and every refusal. It also runs the `f0f17cf` worker against each recovery leaf to reproduce the refusal. `tests/test_extraction_recovery_e2e.py` runs the recovery with the `f0f17cf` guard, then `vrx` through prepare, interruption, refusal without `--resume`, resume, a SHA mismatch found while copying, and `combine-final`.
+`tests/test_validation_isolation.py` runs the real report worker entry up to its Fluent launch for every approved leaf and every refusal. It also runs the `f0f17cf` worker against each recovery leaf to reproduce the refusal. `tests/f0f17cf_recovery_driver.py` runs the recovery in a `git clone --shared` checkout of `f0f17cf`, so the stage metadata is written by the running revision's own code. The run manifests and case UDFs come from the real solver functions; only Fluent, Discovery and the host are replaced. `tests/test_extraction_recovery_e2e.py` extracts all 12 jobs from that tree (Job 2 first, alone) and combines 87 records. It also runs the recovery with the `f0f17cf` guard in process, then `vrx` through prepare, interruption, refusal without `--resume`, resume, a SHA mismatch found while copying, and `combine-final`.

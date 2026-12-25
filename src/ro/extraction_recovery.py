@@ -328,25 +328,47 @@ ANALOGS = {"Q1": ("1",), "Q3": ("15", "16", "18", "19"), "Q5": ("25C", "26C", "2
 
 
 def time_estimate(source, jobs):
-    """Mean measured extraction time of the production analogs of each job (estimates only)."""
-    production, _, state, _ = recovery.production(source, queue_fingerprint)
+    """Measured extraction time per job (estimates only).
 
-    def measured(jid, key):
+    Preferred: the same geometry, from production receipts (diagnostic extraction for
+    Q5) or the source manifest's own extraction record. Otherwise the mean of the
+    group's production analogs (R01: every R receipt).
+    """
+    production, queue, state, _ = recovery.production(source, queue_fingerprint)
+    records = {j["id"]: j for j in queue["jobs"]}
+
+    def receipt(jid):
         entry = state["jobs"].get(jid, {})
-        if not entry.get("result"):
-            return None
-        return number(read_object(contained(production, production / entry["result"])).get(key))
+        return read_object(contained(production, production / entry["result"])) if entry.get("result") else {}
+
+    def key(jid):
+        return "diagnostic_extraction_s" if records[jid]["group"] == "Q5" else "extraction_s"
 
     def mean(values):
         values = [v for v in values if v]
         return sum(values) / len(values) if values else None
 
-    analog = {name: mean(measured(j, "diagnostic_extraction_s" if name == "Q5" else "extraction_s") for j in ids)
-              for name, ids in ANALOGS.items()}
-    analog["R01"] = mean(measured(j, "extraction_s") for j in state["jobs"] if re.fullmatch(r"R\d+", j))
-    per_job = {j["id"]: analog[OWNER[j["id"]]] for j in jobs if not j.get("unavailable")}
-    return dict(analog_extraction_s=analog, per_job_s=per_job,
-                total_s=sum(v for v in per_job.values() if v), incomplete=[j for j, v in per_job.items() if v is None])
+    analog = {name: mean(number(receipt(j).get(key(j))) for j in ids) for name, ids in ANALOGS.items()}
+    analog["R01"] = mean(number(receipt(j).get("extraction_s")) for j in state["jobs"] if re.fullmatch(r"R\d+", j))
+    per_job = {}
+    for job in jobs:
+        if job.get("unavailable"):
+            continue
+        geo = job.get("geo")
+        same = [number(receipt(j).get(key(j))) for j, r in records.items()
+                if r.get("geo") == geo and r["group"] == records[job["id"]]["group"] and j != job["id"]]
+        d = job.get("source") or job.get("extraction_recovery") or {}
+        # The Q5 source manifest holds the native (mfbo profile) extraction, not the diagnostic one.
+        if d.get("source_id") and records[job["id"]]["group"] != "Q5":
+            same.append(number(read_object(historical_path(source, source / d["source_id"] / "manifest.json"))
+                               .get("extraction_wall_time_s")))
+        geometry = [v for v in same if v]
+        per_job[job["id"]] = dict(estimate_s=max(geometry) if geometry else analog[OWNER[job["id"]]],
+                                  basis="same geometry" if geometry else "group analog mean",
+                                  same_geometry_s=geometry)
+    return dict(analog_extraction_s=analog, per_job=per_job,
+                total_s=sum(v["estimate_s"] for v in per_job.values() if v["estimate_s"]),
+                incomplete=[j for j, v in per_job.items() if v["estimate_s"] is None])
 
 
 def disk_estimate(jobs):

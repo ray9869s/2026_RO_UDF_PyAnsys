@@ -20,13 +20,15 @@ then run the real extraction phase. Windows host calls are replaced as in
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 import pytest
 
-from ro import extraction_recovery as er
+from ro import extraction_recovery as er, validation_recovery as recovery
 from ro.solver_common import sha256_file
 from ro.validation_campaign import (
     CAMPAIGN, EXTRACT_RECOVERY_CAMPAIGN, RECOVERY_CAMPAIGN, UDF, Blocked, atomic_json, membrane_leaf, read_object,
@@ -316,3 +318,91 @@ def test_a_completed_recovery_job_is_not_extracted_again(tmp_path):
     jobs = er.queue_jobs(found, {"jobs": list(JOBS.values())})
     assert [j["id"] for j in jobs] == [jid for jid in er.IDS if jid != "2"]
     assert all(j["unavailable"] == "Saved final not extractable: x" for j in jobs)
+
+
+F0F17CF = "f0f17cf93fea3367a8c8a1af5b5982aca2d30ddb"
+
+
+def test_all_twelve_finals_written_by_f0f17cf_are_extracted_once(tmp_path, scripts, monkeypatch, capsys):
+    """The recovery tree is written by the f0f17cf code itself; vrx reads it with this revision.
+
+    Job 2 runs alone first (``--only 2``), then the rest; Job 2 is not extracted again.
+    """
+    require_path_room(tmp_path, EXTRACT_TREE)
+    checkout, source = tmp_path / "f0", tmp_path / "s"
+    subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", str(REPO), str(checkout)], check=True)
+    subprocess.run(["git", "-C", str(checkout), "checkout", "-q", "--detach", F0F17CF], check=True)
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYFLUENT_PROJECT_ROOT")}
+    done = subprocess.run([sys.executable, str(REPO / "tests/f0f17cf_recovery_driver.py"), str(checkout), str(source)],
+                          cwd=tmp_path, env=env, capture_output=True, text=True, timeout=1200)
+    assert done.returncode == 0, done.stdout[-4000:] + done.stderr[-4000:]
+    ran = json.loads(next(line for line in done.stdout.splitlines()
+                          if line.startswith("F0F17CF_RECOVERY ")).split(" ", 1)[1])
+    assert ran["head"] == F0F17CF and ran["codes"] == [0, 0, 2]
+    for jid in er.IDS:
+        assert ran["states"][jid] == dict(status="failed", reason="RuntimeError: extract exited 1",
+                                          failure_class="controller_error")
+    assert all(ran["states"][jid]["status"] == "completed" for jid in ("28", "29", "30", "31"))
+
+    extractor = Extractor("current")
+    host = install(scripts, monkeypatch, tmp_path, extractor)
+    cli = scripts.cli
+    roots = [source / s["campaign"] for s in recovery.STAGES]
+    keep = [source / CAMPAIGN, source / "campaign_v3", source / RECOVERY_CAMPAIGN, *roots]
+    before = {r: files(r) for r in keep}
+    vrx = source / EXTRACT_RECOVERY_CAMPAIGN
+    args = ["--extract-recovery", "--root", str(vrx), "--sources", str(source), "--reserve-gib", "0",
+            "--preferred-free-gib", "1"]
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["prepare", *args]) == 0
+    queue = read_object(vrx / "validation.queue.json")
+    decisions = queue["recovery_inputs"]["jobs"]
+    assert {j: (d["decision"], d.get("reason")) for j, d in decisions.items()} == {
+        j: ("extract", None) for j in er.IDS}
+    assert all(decisions[j]["failure_cause"] == "isolation_guard" for j in er.IDS if j != "R01")
+    assert [j["id"] for j in queue["jobs"]] == list(er.IDS) and not any(j.get("unavailable") for j in queue["jobs"])
+    assert decisions["17A"]["initialization"]["source_id"].endswith("u0p15_p6M")
+    assert {decisions[j]["source_id"].split("/")[-1] for j in ("25", "26B")} == {"u0p2_p6M_hfm", "u0p2_p6M_lfd"}
+    capsys.readouterr()
+
+    # First real job alone; the others stay pending.
+    with pytest.raises(ValueError, match="--only"):
+        cli.main(["run", *args, "--confirm-production", "--only", "28"])
+    assert cli.main(["run", *args, "--confirm-production", "--only", "2"]) == 0
+    state = read_object(vrx / "validation.state.json")["jobs"]
+    assert {j: e["status"] for j, e in state.items()} == {j: "completed" if j == "2" else "pending" for j in er.IDS}
+    assert [p.parts[-8] for p in extractor.calls] == ["2"]
+    two = read_object(vrx / state["2"]["result"])
+    # Then the rest; Job 2 is verified, not extracted again.
+    assert cli.main(["run", *args, "--confirm-production"]) == 0
+    state = read_object(vrx / "validation.state.json")["jobs"]
+    assert {j: e["status"] for j, e in state.items()} == {j: "completed" for j in er.IDS}
+    assert sorted(p.parts[-8] for p in extractor.calls) == sorted(er.IDS)
+    assert read_object(vrx / state["2"]["result"]) == two
+    assert not [c for c in host.calls if c[1] in ("solve_v3", "mesh_mfbo_case", "solve_mfbo_case")]
+    for jid in er.IDS:
+        r = read_object(vrx / state[jid]["result"])
+        assert r["copied_final_cleanup"] and not list(Path(r["leaf"]).glob("*_final.*.h5"))
+    q5 = read_object(vrx / state["25"]["result"])
+    assert (q5["solver_s"], q5["extraction_s"], q5["diagnostic_extraction_s"]) == (60.0, 12.0, 33.0)
+
+    assert cli.main(["combine-final", *args]) == 0
+    final = read_object(vrx / "final_provenance.json")
+    assert final["counts"]["by_origin"] == {"production": 71, "extraction_recovery": 12, "recovery:Q6": 4}
+    assert final["counts"]["completed"] == final["counts"]["solver_completed"] == 87
+    for jid in er.IDS:
+        p = final["jobs"][jid]
+        assert (p["solver_status"], p["extraction_status"], p["extraction_campaign"]) == (
+            "completed", "completed", EXTRACT_RECOVERY_CAMPAIGN)
+        if jid != "R01":
+            assert p["solver_revision"] == F0F17CF and p["solver_campaign"] != EXTRACT_RECOVERY_CAMPAIGN
+    assert final["q5_combined"]
+    assert {r: files(r) for r in keep} == before
+    longest = max(len(str(p)) - len(str(tmp_path)) - 1 for p in source.rglob("*"))
+    assert longest <= EXTRACT_TREE
+    # Time estimate: the same geometry's own measurement wins over the group mean (R01 D0817_a30).
+    r01 = source / decisions["R01"]["source_id"] / "manifest.json"
+    atomic_json(r01, dict(read_object(r01), extraction_wall_time_s=9000.0))
+    timing = er.time_estimate(source, queue["jobs"])["per_job"]
+    assert timing["R01"] == dict(estimate_s=9000.0, basis="same geometry", same_geometry_s=[9000.0])
+    assert timing["2"]["basis"] in ("same geometry", "group analog mean")

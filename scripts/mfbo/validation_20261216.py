@@ -722,8 +722,11 @@ def run_queue(root, source, queue, args, *, smoke=False):
     with runner_lock(root, "smoke" if smoke else "production"):
         if not smoke and not any(e["attempts"] for e in state["jobs"].values()):
             disk_check(root, args.preferred_free_gib)
+        only = getattr(args, "only", None)
         for j in queue["jobs"]:
             entry = state["jobs"][j["id"]]
+            if only and j["id"] not in only:
+                continue
             if (root / "STOP").is_file():
                 print("STOP file observed before next job.")
                 break
@@ -860,6 +863,8 @@ def parser():
     retries.add_argument("--new-attempt", metavar="JOB_ID")
     retries.add_argument("--retry-job", metavar="JOB_ID", help="Retry a failed job in its existing attempt.")
     cli.add_argument("--confirm-production", action="store_true")
+    cli.add_argument("--only", action="append", metavar="JOB_ID",
+                     help="extract-recovery run: process only these jobs; the others stay pending.")
     return cli
 
 
@@ -1001,6 +1006,9 @@ def main(argv=None):
                     if sealed["jobs"][jid]["decision"] != "ineligible" and d != sealed["jobs"][jid]]
         if changed:
             raise Blocked(f"Extraction recovery evidence changed after preparation: {changed}")
+    if args.only and (campaign != EXTRACT_RECOVERY_CAMPAIGN
+                      or not set(args.only) <= {job["id"] for job in queue["jobs"]}):
+        raise ValueError("--only selects existing jobs of the extraction recovery queue.")
     selected = args.new_attempt or args.retry_job
     if selected and (not args.resume or selected not in {job["id"] for job in queue["jobs"]}):
         raise ValueError("An explicit retry requires --resume and an existing job id.")
