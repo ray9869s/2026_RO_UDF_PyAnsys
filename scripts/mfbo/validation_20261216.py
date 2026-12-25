@@ -28,7 +28,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from mfbo import job_queue
-from ro import q5_recovery
+from ro import extraction_recovery, q5_recovery
 from ro import validation_recovery as recovery
 from mfbo.validation_worker import Worker, bo_config, disk_check, evaluation_token, verify_bo_reference
 from ro.host_lock import host_lock_path
@@ -39,11 +39,12 @@ from ro.validation_analysis import (
     bo_report, difference, factorial, history_series, interpolate, matched_comparison, ranking, thesis_check,
 )
 from ro.validation_campaign import (
-    CAMPAIGN, FINE, INIT_RECOVERY_CAMPAIGN, INIT_SOURCE_VELOCITIES, Q1_RECOVERY_CAMPAIGN, Q5_RECOVERY_CAMPAIGN,
+    CAMPAIGN, EXTRACT_RECOVERY_CAMPAIGN, FINE, INIT_RECOVERY_CAMPAIGN, RECOVERY_CAMPAIGN, INIT_SOURCE_VELOCITIES, Q1_RECOVERY_CAMPAIGN, Q5_RECOVERY_CAMPAIGN,
     Q6_RECOVERY_CAMPAIGN, R01_RECOVERY_CAMPAIGN, STANDARD, TARGET, UDF, UDF_SHA,
     Blocked, DiskBlocked, Unavailable, atomic_json,
     benchmark_inventory, contained, inventory_counts, plan, planned_root_text,
-    r2_acceptance, read_object, resolved_sources, r4_sources, source_pair, workspace,
+    historical_path, queue_fingerprint, r2_acceptance, read_object, resolved_sources, r4_sources, source_pair,
+    workspace,
 )
 
 DEFAULT_ROOT = "C:/ro_data_mfbo/validation_20261216"
@@ -60,7 +61,7 @@ def utc_now():
 
 RECOVERY_FLAGS = {"q5_recovery": Q5_RECOVERY_CAMPAIGN, "init_recovery": INIT_RECOVERY_CAMPAIGN,
                   "q1_recovery": Q1_RECOVERY_CAMPAIGN, "r01_recovery": R01_RECOVERY_CAMPAIGN,
-                  "q6_recovery": Q6_RECOVERY_CAMPAIGN}
+                  "q6_recovery": Q6_RECOVERY_CAMPAIGN, "extract_recovery": EXTRACT_RECOVERY_CAMPAIGN}
 NEW_STAGES = {Q1_RECOVERY_CAMPAIGN, R01_RECOVERY_CAMPAIGN, Q6_RECOVERY_CAMPAIGN}
 
 
@@ -82,6 +83,8 @@ def host_only(args):
         raise ValueError(f"Historical source root must be canonical: {source}")
     if root == source or source.is_relative_to(root):
         raise ValueError("Validation output and historical source paths overlap.")
+    if campaign == EXTRACT_RECOVERY_CAMPAIGN and root.parent != source:
+        raise ValueError("The extraction recovery root must be a direct child of the source root.")
     return root, source
 
 
@@ -95,6 +98,10 @@ def job_settings(job):
         settings["resolved_initial_hf"] = [list(p.key()) for p in points]
         settings["resolved_initial_lf"] = settings["resolved_initial_hf"] if job["method"] == "mfbo" else []
         return settings
+    if job["kind"] == "extract_only":
+        return {"phases": sorted(extraction_recovery.EXTRACT_ONLY_PHASES), "cad_mesh_solve": None,
+                "diagnostics": "CP-A/B/C and membrane fields", "native_fidelity": job.get("level"),
+                "source": (job.get("source") or {}).get("source_id") or job.get("resolution")}
     if job["group"] == "Q5":
         return {"native_fidelity": job["level"], "udf": UDF, "processors": 50,
                 "mesh_family": "original_optimization", "shared_mesh_group": job["mesh_group"]}
@@ -242,6 +249,8 @@ def stage_plan(campaign, fidelity):
         return recovery.r01_placeholder(fidelity)
     if campaign == Q5_RECOVERY_CAMPAIGN:
         return q5_recovery.recovery_plan(fidelity)
+    if campaign == EXTRACT_RECOVERY_CAMPAIGN:
+        return extraction_recovery.placeholder(fidelity)
     return initialization_recovery_plan(fidelity)
 
 
@@ -292,6 +301,149 @@ def preflight_stage(root, source, campaign, fidelity, args):
     if problems:
         raise Blocked("; ".join(problems))
     return jobs, inputs
+
+
+def preflight_extraction(root, source, args, *, verify=True):
+    """Read-only. Which saved finals the extraction-only campaign extracts, and why the others are not."""
+    job_queue.require_no_live_fluent("extraction recovery preflight")
+    if (sha256_file(REPO / "udfs" / UDF) != UDF_SHA
+            or os.environ.get("RO_FLUENT_MPI", "intel").casefold() != "intel"):
+        raise Blocked("Check the production UDF and Intel MPI.")
+    found = extraction_recovery.inspect(source, verify=verify)
+    _, production_queue, _, _ = recovery.production(source, queue_fingerprint)
+    jobs = extraction_recovery.queue_jobs(found, production_queue)
+    budget = extraction_recovery.path_budget(source, root, jobs)
+    disk = extraction_recovery.disk_estimate(jobs)
+    timing = extraction_recovery.time_estimate(source, jobs)
+    parent = next(p for p in (root, *root.parents) if p.is_dir())
+    free = shutil.disk_usage(parent).free / 1024**3
+    need = args.reserve_gib + disk["peak_copy_bytes"] / 1024**3 + 3
+    problems = [f"Path budget exceeded: {c['job']}" for c in budget["checks"] if not c["ok"]]
+    if free < need:
+        problems.append(f"{free:.1f} GiB free, need {need:.1f} GiB (reserve, largest copied pair, reports)")
+    rows = {jid: {k: d.get(k) for k in ("stage", "decision", "reason", "source_id", "final_sha256",
+                                        "recovery_status", "failure_cause", "receipt")}
+            for jid, d in found["jobs"].items()}
+    print("EXTRACT_PREFLIGHT", json.dumps(dict(
+        campaign=EXTRACT_RECOVERY_CAMPAIGN, root=str(root), jobs=rows, queued=[j["id"] for j in jobs],
+        extract=[j["id"] for j in jobs if not j.get("unavailable")], stages=found["stages"],
+        path_budget=budget, disk=disk, time_estimate=timing, free_gib=free, need_gib=need, problems=problems), ensure_ascii=False))
+    if problems:
+        raise Blocked("; ".join(problems))
+    return jobs, dict(found, path_budget=budget, disk=disk)
+
+
+def attempt_head(base, jid, entry):
+    attempt = entry.get("attempt")
+    if not attempt:
+        return None
+    return read_object(contained(base, base / "jobs" / jid / attempt / "attempt_manifest.json")).get("git_head")
+
+
+def combine_final(root, source, queue, state, fidelity):
+    """One summary of all 87 records: production, recovery stages and the extraction-only campaign.
+
+    Each job is taken from exactly one place: the extraction-only receipt when that
+    campaign holds the job, otherwise its recovery stage, otherwise production.
+    Nothing outside ``root`` is written.
+    """
+    production, pqueue, pstate, key = recovery.production(source, queue_fingerprint)
+    sealed = read_object(historical_path(source, source / RECOVERY_CAMPAIGN / "recovery_plan.json"))
+    if (not sealed or sealed.get("production_fingerprint") != key
+            or recovery.production_snapshot(production, pstate) != sealed.get("production_snapshot")):
+        raise Blocked("The production campaign changed after the recovery plan was sealed.")
+    inputs = queue["recovery_inputs"]
+    if (extraction_recovery.recovery_plan_sha256(source) != inputs["recovery_plan_sha256"]
+            or inputs["production_fingerprint"] != key):
+        raise Blocked("The recovery plan or production changed after the extraction recovery was prepared.")
+    records = extraction_recovery.recovery_finished(source)
+    for name, (sroot, squeue, _) in records.items():
+        if inputs["stages"][name] != dict(root=str(sroot), queue_fingerprint=squeue["fingerprint"],
+                                          git_head=squeue["git_head"]):
+            raise Blocked(f"Recovery stage {name} changed after the extraction recovery was prepared.")
+    owner = {jid: stage["name"] for stage in recovery.STAGES for jid in stage["ids"]}
+    extracted = {j["id"]: j for j in queue["jobs"]}
+    if not set(extracted) <= set(extraction_recovery.IDS):
+        raise Blocked("The extraction recovery queue holds a job outside its roster.")
+    merged, results, bases, provenance, used = {}, {}, {}, {}, set()
+    for job in pqueue["jobs"]:
+        jid = job["id"]
+        original = pstate["jobs"][jid]
+        if jid in extracted:
+            origin, base = "extraction_recovery", root
+            entry = state.get("jobs", {}).get(jid, {"status": "pending"})
+        elif jid in owner:
+            origin, (base, _, sstate) = f"recovery:{owner[jid]}", records[owner[jid]]
+            entry = sstate["jobs"][jid]
+        else:
+            origin, base, entry = "production", production, original
+        path = contained(base, base / entry["result"]) if entry.get("result") else None
+        r = {}
+        if path is not None:
+            if path in used:
+                raise Blocked(f"Receipt counted twice: {path}")
+            used.add(path)
+            r = results[jid] = read_object(path)
+            if origin != "production":
+                verify_receipt(base, r)
+            bases[jid] = base
+        merged[jid] = {**entry, "id": jid, "result": None if path is None else str(path)}
+        historical = job["kind"] in ("historical_extract", "travel_reference")
+        row = dict(job_id=jid, group=job["group"], kind=job["kind"], origin=origin,
+                   original_campaign=CAMPAIGN, original_status=original.get("status"),
+                   original_attempt=original.get("attempt"), receipt=None if path is None else str(path),
+                   receipt_sha256=None if path is None else sha256_file(path),
+                   source_job_id=jid, source_final_sha256=r.get("pair_sha256"),
+                   numerical_gate=dict(native=r.get("native_acceptance", r.get("source_acceptance", r.get("acceptance"))),
+                                       diagnostic=r.get("diagnostic_gate", {}).get("convergence_quality"),
+                                       response_valid=r.get("response", {}).get("valid")))
+        campaign = Path(base).name
+        if origin == "extraction_recovery":
+            d = extracted[jid].get("source") or extracted[jid].get("extraction_recovery")
+            solved = d["decision"] == "extract"
+            row.update(solver_campaign=d["source_campaign"], solver_revision=d.get("solver_revision"),
+                       solver_attempt=d.get("source_attempt"), solver_status="completed" if solved
+                       else (d.get("recovery_status") or {}).get("status"),
+                       recovery_stage_status=d.get("recovery_status"), source_id=d.get("source_id"),
+                       extraction_campaign=campaign, extractor_revision=attempt_head(base, jid, entry),
+                       extraction_attempt=entry.get("attempt"), extraction_status=entry.get("status"),
+                       extraction_reason=entry.get("reason"),
+                       source_final_sha256=d.get("final_sha256") or r.get("pair_sha256"))
+        else:
+            head = attempt_head(base, jid, entry)
+            source_manifest = r.get("source_provenance", {}).get("source_manifest", {})
+            row.update(solver_campaign=str(job.get("source_id") or "").split("/")[0] if historical else campaign,
+                       solver_revision=source_manifest.get("git_head") if historical else head,
+                       solver_attempt=None if historical else entry.get("attempt"),
+                       solver_status=("completed" if r else None) if historical else entry.get("status"),
+                       extraction_campaign=campaign, extractor_revision=head,
+                       extraction_attempt=entry.get("attempt"), extraction_status=entry.get("status"),
+                       extraction_reason=entry.get("reason"))
+        if job["group"] == "Q6" and r:
+            row["search_integrity"] = r.get("bo", {}).get("search_integrity")
+        provenance[jid] = row
+    if list(provenance) != [j["id"] for j in pqueue["jobs"]] or len(results) != len(used):
+        raise Blocked("Final combination does not hold every job exactly once.")
+    summarize(root, {**pqueue, "fingerprint": key}, {"jobs": merged}, results=results, roots=bases)
+    q5 = None
+    q5_root, q5_queue, q5_state = records["Q5"]
+    if all(state.get("jobs", {}).get(j, {}).get("status") == "completed" or
+           (j not in extracted and q5_state["jobs"][j]["status"] == "completed") for j in q5_recovery.IDS):
+        q5 = q5_recovery.combine(q5_root, source, q5_queue, q5_state, fidelity, verify_receipt,
+                                 extracted={j: (root, state) for j in q5_recovery.IDS if j in extracted})
+        atomic_json(contained(root, root / "q5_combined.json"), q5)
+    counts = dict(total=len(provenance), completed=sum(p["extraction_status"] in SUCCESS for p in provenance.values()),
+                  solver_completed=sum(p["solver_status"] in SUCCESS for p in provenance.values()),
+                  by_origin={o: sum(p["origin"] == o for p in provenance.values())
+                             for o in dict.fromkeys(p["origin"] for p in provenance.values())},
+                  extraction_recovery={jid: provenance[jid]["extraction_status"] for jid in extracted})
+    atomic_json(contained(root, root / "final_provenance.json"), dict(
+        created_at=utc_now(), git_head=read_git_head(REPO), production_fingerprint=key,
+        production_immutable=True, recovery_plan_sha256=inputs["recovery_plan_sha256"],
+        extraction_queue_fingerprint=queue["fingerprint"], q5_combined=q5 is not None,
+        superseded_production_q6=sealed.get("superseded_production_q6"), counts=counts, jobs=provenance))
+    print("FINAL_COMBINED", json.dumps(counts))
+    return 0
 
 
 def bo_cad_preflight(source):
@@ -682,14 +834,10 @@ def run_queue(root, source, queue, args, *, smoke=False):
     return 2 if errors else 0
 
 
-def queue_fingerprint(value):
-    import hashlib
-    return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
-
-
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("command", choices=("plan","preflight","prepare","run","status","summarize","smoke","combine-q5"))
+    cli.add_argument("command", choices=("plan", "preflight", "prepare", "run", "status", "summarize", "smoke",
+                                         "combine-q5", "combine-final"))
     cli.add_argument("--root")
     recovery = cli.add_mutually_exclusive_group()
     recovery.add_argument("--init-recovery", action="store_true", help="Use a separate queue containing only 17A/17B.")
@@ -697,6 +845,8 @@ def parser():
     recovery.add_argument("--q1-recovery", action="store_true", help="Separate queue for Q1 jobs 2-8.")
     recovery.add_argument("--r01-recovery", action="store_true", help="Separate extraction-only queue for R01.")
     recovery.add_argument("--q6-recovery", action="store_true", help="Separate queue for fresh searches 28-31.")
+    recovery.add_argument("--extract-recovery", action="store_true",
+                          help="Extraction-only queue for the saved Q1/Q3/Q5 finals and R01 (no CAD, mesh or solve).")
     cli.add_argument("--q1-cad-root", help="Root holding geometries/pillar/<geo> of the recovered Q1 CAD "
                      "(default: the production models/v3).")
     cli.add_argument("--sources", default=DEFAULT_SOURCE)
@@ -719,6 +869,8 @@ def main(argv=None):
     campaign = campaign_id(args)
     if args.command == "combine-q5" and not args.q5_recovery:
         raise ValueError("combine-q5 requires --q5-recovery.")
+    if args.command == "combine-final" and not args.extract_recovery:
+        raise ValueError("combine-final requires --extract-recovery.")
     if args.command == "plan":
         if campaign != CAMPAIGN:
             jobs = stage_plan(campaign, fidelity)
@@ -741,6 +893,9 @@ def main(argv=None):
         elif campaign in NEW_STAGES:
             jobs, inputs = preflight_stage(root, source, campaign, fidelity, args)
             inventory = []
+        elif campaign == EXTRACT_RECOVERY_CAMPAIGN:
+            jobs, inputs = preflight_extraction(root, source, args)
+            inventory = []
         elif args.init_recovery:
             jobs = initialization_recovery_plan(fidelity)
             preflight_initialization_recovery(root, source, jobs, reserve=args.reserve_gib,
@@ -761,7 +916,7 @@ def main(argv=None):
             if root.exists() and any(root.iterdir()):
                 raise Blocked("Q5 recovery requires an unused output root.")
             queue["q5_sources"] = inputs
-        if campaign in NEW_STAGES:
+        if campaign in NEW_STAGES or campaign == EXTRACT_RECOVERY_CAMPAIGN:
             if root.exists() and any(root.iterdir()):
                 raise Blocked(f"{campaign} requires an unused output root.")
             queue["recovery_inputs"] = inputs
@@ -798,6 +953,9 @@ def main(argv=None):
         raise Blocked(f"Unexpected {campaign} jobs or settings.")
     if campaign == R01_RECOVERY_CAMPAIGN and queue["jobs"] != [queue["recovery_inputs"]["r01"]["job"]]:
         raise Blocked("Unexpected R01 recovery job.")
+    if campaign == EXTRACT_RECOVERY_CAMPAIGN and queue["jobs"] != extraction_recovery.queue_jobs(
+            queue["recovery_inputs"], recovery.production(source, queue_fingerprint)[1]):
+        raise Blocked("Unexpected extraction recovery jobs.")
     queue["fingerprint"] = given
     state = read_object(contained(root, root / "validation.state.json"))
     if args.command == "combine-q5":
@@ -809,6 +967,9 @@ def main(argv=None):
             atomic_json(contained(root, root / "q5_combined.json"), combined)
             print("Q5_COMBINED", json.dumps(combined["analysis"]))
         return 0
+    if args.command == "combine-final":
+        with runner_lock(root, "combine-final"):
+            return combine_final(root, source, queue, state, fidelity)
     if args.command == "status":
         for j in queue["jobs"]:
             record = state.get("jobs", {}).get(j["id"], {})
@@ -831,6 +992,15 @@ def main(argv=None):
                 Q6_RECOVERY_CAMPAIGN: ("production_fingerprint", "bo_reference_functions", "bo_cad")}[campaign]
         if problems or any(current[k] != sealed[k] for k in keys):
             raise Blocked(f"{campaign} production evidence changed after preparation: {problems}")
+    if campaign == EXTRACT_RECOVERY_CAMPAIGN:
+        sealed = queue["recovery_inputs"]
+        current = extraction_recovery.inspect(source, verify=False)
+        changed = [k for k in ("production_fingerprint", "recovery_plan_sha256", "stages") if current[k] != sealed[k]]
+        # A job sealed as ineligible stays unavailable; final pairs are hashed again while copied.
+        changed += [jid for jid, d in current["jobs"].items()
+                    if sealed["jobs"][jid]["decision"] != "ineligible" and d != sealed["jobs"][jid]]
+        if changed:
+            raise Blocked(f"Extraction recovery evidence changed after preparation: {changed}")
     selected = args.new_attempt or args.retry_job
     if selected and (not args.resume or selected not in {job["id"] for job in queue["jobs"]}):
         raise ValueError("An explicit retry requires --resume and an existing job id.")

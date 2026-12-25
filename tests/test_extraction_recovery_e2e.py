@@ -1,0 +1,318 @@
+"""The f0f17cf extraction failure, then the extraction-only campaign ``vrx``, end to end.
+
+1. The recovery orchestrator runs every stage on a synthetic workspace with the
+   report worker's f0f17cf guard: Q1, Q3, Q5 and R01 solve (or stage) and then fail
+   their membrane extraction exactly as on the Windows host; Q6 completes natively.
+2. ``validation_20261216.py --extract-recovery`` plans, preflights and prepares
+   from those stage roots, runs (interrupted once, refused without --resume,
+   resumed), and ``combine-final`` joins production, recovery and extraction.
+
+Real code: both CLIs' ``main``, every stage's preflight/prepare/run, ``run_queue``,
+``Worker.extract``/``historical``/``solve_factorial``/``extraction_only``/
+``clone_solution``, the source evidence (``ro.extraction_recovery``), the membrane
+guard ``membrane_leaf`` the report worker calls, receipts, ``summarize`` and both
+combines. The report worker child itself is replaced at ``_common.launch_extract``
+by a stand-in that applies the f0f17cf or the current guard to the same arguments
+and writes synthetic reports. Q1/Q3 mesh+solve write a synthetic final leaf and
+then run the real extraction phase. Windows host calls are replaced as in
+``test_validation_recovery_e2e``.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import subprocess
+
+import pytest
+
+from ro import extraction_recovery as er
+from ro.solver_common import sha256_file
+from ro.validation_campaign import (
+    CAMPAIGN, EXTRACT_RECOVERY_CAMPAIGN, RECOVERY_CAMPAIGN, UDF, Blocked, atomic_json, membrane_leaf, read_object,
+)
+from helpers import check_path_room, require_path_room
+from test_validation_recovery_e2e import (  # noqa: F401  (fixture)
+    JOBS, Host, build_source, files, scripts, touch, write_reports,
+)
+
+REPO = Path(__file__).resolve().parents[1]
+# Longest path below tmp_path: the Q5 recovery leaf's extract attempt log
+# s/validation_20261216_q5_recovery/jobs/26B/a01/d/runs/.../<geo>__<mesh>__<run>__extract_attempt1.log
+EXTRACT_TREE = 224
+
+
+class Extractor:
+    """The report worker child: the guard of one revision, then synthetic reports."""
+
+    def __init__(self, mode):
+        self.mode = mode
+        self.calls = []
+        self.fail_other = set()
+        self.interrupt = set()
+
+    def __call__(self, data_root, run_directory, case, *, geo_id, mesh_id, run_id, extra_argv=None, **kwargs):
+        from batch_report_extract import extract_attempt_log_path
+
+        leaf = Path(run_directory)
+        self.calls.append(leaf)
+        log = extract_attempt_log_path(leaf, geo_id, mesh_id, run_id, len(er.extract_logs(leaf, geo_id, mesh_id,
+                                                                                          run_id)) + 1)
+        jid = leaf.parts[-8]
+        try:
+            if jid in self.fail_other:
+                raise RuntimeError("Fluent license checkout failed")
+            if os.environ.get("RO_VALIDATION_MEMBRANE") == "1":
+                if self.mode == "f0f17cf":
+                    if next((p for p in leaf.absolute().parents if p.name == CAMPAIGN), None) is None:
+                        raise ValueError(er.GUARD_MESSAGE)
+                else:
+                    membrane_leaf(leaf, requested=str(leaf), data_root=str(data_root),
+                                  outputs=(leaf / "post", leaf / "post/reports"))
+        except (ValueError, RuntimeError) as exc:
+            log.write_text(f"Traceback (most recent call last):\n{type(exc).__name__}: {exc}\n", encoding="utf-8")
+            return subprocess.CompletedProcess([], 1)
+        if jid in self.interrupt:
+            self.interrupt.discard(jid)
+            raise KeyboardInterrupt()
+        write_reports(leaf)
+        atomic_json(leaf / "manifest.json", dict(read_object(leaf / "manifest.json"), extraction_wall_time_s=33.0))
+        log.write_text("extract ok\n", encoding="utf-8")
+        return subprocess.CompletedProcess([], 0)
+
+
+def install(scripts, monkeypatch, tmp_path, extractor):
+    """The e2e host with the real extraction phase and the f0f17cf-era solve state."""
+    w = scripts.worker
+    real_extract = w.Worker.extract
+    host = Host(scripts, monkeypatch, tmp_path)
+    host.interrupts.update(Q5=0, Q6=0)
+    monkeypatch.setattr(w.Worker, "extract", real_extract)
+    monkeypatch.setattr(w._common, "launch_extract", extractor)
+    head = scripts.cli.read_git_head(REPO)
+    udf = er.expected_case_udf(0.2)
+    original_launch = w.Worker.launch
+
+    def launch(self, script, args, **kwargs):
+        original_launch(self, script, args, **kwargs)
+        if script.endswith("solve_mfbo_case.py"):
+            leaf = self.data / "runs/pillar" / self.job["geo"] / self.job["mesh"] / self.job["run"]
+            atomic_json(leaf / "manifest.json", dict(read_object(leaf / "manifest.json"), stop_reason="hf_monitor_stable",
+                        u_target_ms=0.2, p_gauge_pa=6e6, git_head=head))
+            (leaf / UDF).write_bytes(udf)
+
+    def solve_v3(self):
+        """Mesh and solve are synthetic; the extraction phase that follows is the real one."""
+        j = self.job
+        host.calls.append((j["id"], "solve_v3"))
+        family, geo, mesh, run = (j[k] for k in ("family", "geo", "mesh", "run"))
+        digest = sha256_file(REPO / "udfs" / UDF)[:63] + "e"
+        info = {"mesh_sha256": digest, "geo_id": geo, "mesh_id": mesh}
+        if j.get("dimensions"):
+            model = self.safe(self.root / "models/v3")
+            g = self.ensure_cad(model, j)          # real sealed CAD staging
+            atomic_json(model / "meshes" / family / geo / mesh / "manifest.json", info)
+            local_g = self.data / "geometries" / family / geo
+            self.copy(g / f"{geo}_meta.json", local_g / f"{geo}_meta.json")
+        atomic_json(self.data / "meshes" / family / geo / mesh / "manifest.json", info)
+        atomic_json(self.attempt / "resolved_settings.json", {"mesh_manifest": info})
+        leaf = self.data / "runs" / family / geo / mesh / run
+
+        def solve():
+            leaf.mkdir(parents=True)
+            pair = {}
+            for ext, field in (("cas", "final_case_sha256"), ("dat", "final_data_sha256")):
+                pair[field] = sha256_file(touch(leaf / f"{geo}_{run}_final.{ext}.h5", (j["id"] + ext).encode()))
+            manifest = dict(geo_id=geo, run_id=run, mesh_id=mesh, family=family, mesh_sha256=digest,
+                            iterations_run=1400, convergence_quality="PASS", stop_reason="residual_converged",
+                            udf_version=UDF, solver_wall_time_s=5400.0, continuity_final=1e-5,
+                            u_target_ms=0.2, p_gauge_pa=6e6, git_head=head, analytic_cwall=1, **pair)
+            (leaf / UDF).write_bytes(udf)
+            if j.get("init_source"):
+                hashes = j.get("init_source_hashes") or ["1" * 64, "2" * 64]
+                manifest["init_from"] = dict(run_id=Path(j["init_source"]).name, final_case_sha256=hashes[0],
+                                             final_data_sha256=hashes[1])
+                atomic_json(self.attempt / "initialization.json", dict(
+                    source_id=j["init_source"], source_sha256=hashes, target_run=str(leaf), target_velocity="0.200",
+                    udf_compatibility=dict(target_case_sha256=sha256_file(leaf / UDF))))
+            atomic_json(leaf / "manifest.json", manifest)
+
+        self.phase("solve", solve)
+        if j.get("init_source"):
+            self.verify_initialized_target(leaf, digest)
+        self.phase("extract", lambda: self.extract(leaf), extra_gib=3)
+        raise AssertionError("the f0f17cf guard refuses every recovery leaf")
+
+    monkeypatch.setattr(w.Worker, "launch", launch)
+    monkeypatch.setattr(w.Worker, "solve_v3", solve_v3)
+    return host
+
+
+def test_extraction_only_recovery_end_to_end(tmp_path, scripts, monkeypatch, capsys):
+    require_path_room(tmp_path, EXTRACT_TREE)
+    source = tmp_path / "s"
+    production = build_source(source, monkeypatch)
+    extractor = Extractor("f0f17cf")
+    extractor.fail_other.add("8")
+    host = install(scripts, monkeypatch, tmp_path, extractor)
+    o, cli = scripts.orchestrator, scripts.cli
+    root = source / RECOVERY_CAMPAIGN
+    common = ["--root", str(root), "--sources", str(source), "--reserve-gib", "0",
+              "--stage-start-free-gib", "1", "--preferred-free-gib", "0"]
+    monkeypatch.chdir(tmp_path)
+
+    # 1. The recovery as it ran at f0f17cf: every membrane extraction is refused.
+    assert o.main(["preflight", *common]) == 0
+    assert o.main(["prepare", *common]) == 0
+    assert o.main(["run", *common, "--confirm-production"]) == 2
+    roots = o.stage_roots(root)
+    for name, ids in er.TARGETS:
+        jobs = read_object(roots[name] / "validation.state.json")["jobs"]
+        assert {j: (jobs[j]["status"], jobs[j]["reason"]) for j in ids} == {
+            j: ("failed", "RuntimeError: extract exited 1") for j in ids}
+    assert all(e["status"] == "completed" for e in read_object(roots["Q6"] / "validation.state.json")["jobs"].values())
+    for leaf in extractor.calls:
+        log = er.extract_logs(leaf, *leaf.parts[-3:])[-1].read_text(encoding="utf-8")
+        assert (er.GUARD_MESSAGE in log) == (leaf.parts[-8] != "8")
+        # The current guard accepts each of these leaves while its job runs.
+        assert leaf.parents[4].name == "d" and leaf.parents[8].name in {r.name for r in roots.values()}
+
+    # A final pair that no longer matches its manifest is not extracted.
+    tampered = next((roots["Q1"] / "jobs/7/a01/d/runs").rglob("*_final.dat.h5"))
+    tampered.write_bytes(b"changed")
+
+    # 2. The extraction-only campaign.
+    vrx = source / EXTRACT_RECOVERY_CAMPAIGN
+    args = ["--extract-recovery", "--root", str(vrx), "--sources", str(source), "--reserve-gib", "0",
+            "--preferred-free-gib", "1"]
+    before = {r: files(r) for r in (production, source / "campaign_v3", *roots.values(), root)}
+    calls, children = len(host.calls), len(host.children.calls)
+    capsys.readouterr()
+    assert cli.main(["plan", "--extract-recovery"]) == 0
+    assert [line.split()[0] for line in capsys.readouterr().out.splitlines()[1:]] == list(er.IDS)
+    assert cli.main(["preflight", *args]) == 0 and not vrx.exists()
+    capsys.readouterr()
+    assert cli.main(["prepare", *args]) == 0
+    queue = read_object(vrx / "validation.queue.json")
+    decisions = queue["recovery_inputs"]["jobs"]
+    assert {j: d["decision"] for j, d in decisions.items()} == {
+        **{j: "extract" for j in er.IDS}, "7": "ineligible", "8": "ineligible"}
+    assert "SHA-256 mismatch" in decisions["7"]["reason"] and "another reason" in decisions["8"]["reason"]
+    assert [j["id"] for j in queue["jobs"]] == list(er.IDS)
+    assert {j["id"] for j in queue["jobs"] if j.get("unavailable")} == {"7", "8"}
+    assert decisions["17A"]["initialization"]["source_id"] == JOBS["17A"]["init_source"]
+    assert decisions["25"]["mesh_sha256"] == decisions["26B"]["mesh_sha256"]
+    assert decisions["R01"]["source_id"].startswith("campaign_v3/")
+    assert queue["recovery_inputs"]["path_budget"]["passed"]
+    with pytest.raises(Blocked, match="Refusing to overwrite"):
+        cli.main(["prepare", *args])
+    with pytest.raises(Blocked, match="--confirm-production"):
+        cli.main(["run", *args])
+
+    # The current guard, through the same child boundary. Job 3 is interrupted once.
+    extractor.mode = "current"
+    extractor.fail_other.clear()
+    extractor.interrupt.add("3")
+    first = len(extractor.calls)
+    assert cli.main(["run", *args, "--confirm-production"]) == 2
+    state = read_object(vrx / "validation.state.json")["jobs"]
+    assert (state["2"]["status"], state["3"]["status"]) == ("completed", "interrupted")
+    with pytest.raises(Blocked, match="--resume"):
+        cli.main(["run", *args, "--confirm-production"])
+    # Same size and timestamp, other bytes: the run-time comparison passes, the copy's SHA-256 does not.
+    six = next((roots["Q1"] / "jobs/6/a01/d/runs").rglob("*_final.cas.h5"))
+    original, stamp = six.read_bytes(), six.stat()
+    six.write_bytes(bytes(b ^ 1 for b in original))
+    os.utime(six, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert cli.main(["run", *args, "--confirm-production", "--resume"]) == 0
+    six.write_bytes(original)
+    os.utime(six, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    state = read_object(vrx / "validation.state.json")["jobs"]
+    assert {j: e["status"] for j, e in state.items()} == {
+        **{j: "completed" for j in er.IDS}, "6": "unavailable", "7": "unavailable", "8": "unavailable"}
+    assert "SHA-256 mismatch" in state["6"]["reason"]
+    assert cli.main(["run", *args, "--confirm-production"]) == 0    # nothing is extracted twice
+    extracted = extractor.calls[first:]
+    assert len(extracted) == 10 and all(p.is_relative_to(vrx) for p in extracted)   # 3 twice: interrupted once
+
+    # No CAD, mesh or solve; the working copies are gone, the receipts keep the provenance.
+    assert host.calls[calls:] == [] and len(host.children.calls) == children
+    for jid in ("2", "3", "4", "5", "17A", "17B", "25", "26B", "R01"):
+        r = read_object(vrx / state[jid]["result"])
+        assert not list(Path(r["leaf"]).glob("*_final.*.h5")) and r["copied_final_cleanup"]
+        assert r["response"]["installed_lmh"] == 24.0
+        if jid != "R01":
+            x = r["extraction_recovery"]
+            assert x["extraction_campaign"] == EXTRACT_RECOVERY_CAMPAIGN and x["failure_cause"] == "isolation_guard"
+            assert list(r["pair_sha256"]) == x["final_sha256"] and x["source_attempt"] == "a01"
+            assert r["recovery_extraction_s"] == 33.0 and r["historical_solver_s"] in (5400.0, 60)
+    q5 = read_object(vrx / state["25"]["result"])
+    assert (q5["solver_s"], q5["extraction_s"], q5["diagnostic_extraction_s"]) == (60, 12, 33.0)
+    assert q5["native_acceptance"]["raw"]["convergence_quality"] == "PASS" and q5["factors"] == JOBS["25"]["factors"]
+    assert read_object(vrx / state["17B"]["result"])["initialization"]["source_id"] == JOBS["17B"]["init_source"]
+    assert read_object(vrx / state["2"]["result"])["cad_provenance"]["decision"] == "reuse"
+
+    # 3. One combination over 87 records, each job once.
+    capsys.readouterr()
+    assert cli.main(["combine-final", *args]) == 0
+    final = read_object(vrx / "final_provenance.json")
+    jobs = final["jobs"]
+    assert list(jobs) == [j["id"] for j in read_object(production / "validation.queue.json")["jobs"]]
+    assert len(jobs) == len(JOBS) == 87
+    assert final["counts"]["by_origin"] == {"production": 71, "extraction_recovery": 12, "recovery:Q6": 4}
+    assert final["counts"]["completed"] == 71 + 4 + 9 and final["counts"]["solver_completed"] == 71 + 4 + 10
+    two, six, eight, r01 = jobs["2"], jobs["6"], jobs["8"], jobs["R01"]
+    assert (two["solver_campaign"], two["extraction_campaign"]) == ("vrec_20261216_q1", EXTRACT_RECOVERY_CAMPAIGN)
+    assert two["solver_revision"] == two["extractor_revision"] == cli.read_git_head(REPO)
+    assert (two["solver_status"], two["extraction_status"], two["solver_attempt"]) == ("completed", "completed", "a01")
+    assert two["source_final_sha256"] == decisions["2"]["final_sha256"]
+    assert two["numerical_gate"]["native"] is not None and two["original_status"] == "failed"
+    assert (six["solver_status"], six["extraction_status"]) == ("completed", "unavailable")
+    assert (eight["solver_status"], eight["extraction_status"]) == ("failed", "unavailable")
+    assert r01["solver_campaign"] == "campaign_v3" and r01["extraction_status"] == "completed"
+    assert jobs["28"]["origin"] == "recovery:Q6" and jobs["28"]["search_integrity"]["completed"] is True
+    assert jobs["1"]["origin"] == "production" and jobs["1"]["extraction_campaign"] == CAMPAIGN
+    receipts = [p["receipt"] for p in jobs.values() if p["receipt"]]
+    assert len(receipts) == len(set(receipts))
+    assert final["q5_combined"] and (vrx / "q5_combined.json").is_file()
+    assert (vrx / "validation_summary.csv").is_file() and "FINAL_COMBINED" in capsys.readouterr().out
+
+    # Production, campaign_v3, every recovery stage and the orchestration root are unchanged.
+    assert {r: files(r) for r in before} == before
+    check_path_room(tmp_path, EXTRACT_TREE)
+
+
+def test_extraction_only_jobs_cannot_generate_cad_mesh_or_solve(tmp_path, scripts, monkeypatch):
+    w = scripts.worker
+    monkeypatch.setattr(w, "disk_check", lambda *a, **k: 1e15)
+    monkeypatch.setattr(scripts.job_queue, "require_no_live_fluent", lambda *a: None)
+    root = tmp_path / EXTRACT_RECOVERY_CAMPAIGN
+    attempt = root / "jobs/2/a01"
+    attempt.mkdir(parents=True)
+    for kind in ("extract_only", "historical_extract"):
+        worker = w.Worker(root, tmp_path, {"id": "2", "kind": kind, "group": "Q1"}, attempt, 0)
+        for name in ("cad", "stage_cad", "mesh", "copy_mesh", "solve", "native_solve_extract",
+                     "copy_initialization", "diagnostic_extract"):
+            with pytest.raises(Blocked, match="must not run phase"):
+                worker.phase(name, lambda: None)
+        for script in ("scripts/generate_pillar_cad.py", "scripts/mfbo/mesh_mfbo_case.py",
+                       "scripts/mfbo/solve_mfbo_case.py"):
+            with pytest.raises(Blocked, match="must not launch"):
+                worker.launch(script, [])
+        assert worker.phase("copy_source", lambda: 7) == 7
+
+
+def test_a_completed_recovery_job_is_not_extracted_again(tmp_path):
+    source = tmp_path / "s"
+    root = source / "vrec_20261216_q1"
+    receipt = root / "jobs/2/a01/result.json"
+    atomic_json(receipt, {"response": {"installed_lmh": 24.0}})
+    queue = dict(campaign_id="vrec_20261216_q1", fingerprint="k", git_head="h", jobs=[JOBS["2"]])
+    state = dict(jobs={"2": dict(status="completed", attempt="a01", result="jobs/2/a01/result.json")})
+    decided = er.decide(source, "Q1", "2", {"Q1": (root, queue, state)}, (None, None, None, None), verify=True)
+    assert decided["decision"] == "completed" and decided["receipt_sha256"] == sha256_file(receipt)
+    found = {"jobs": {jid: decided if jid == "2" else dict(stage=er.OWNER[jid], decision="ineligible", reason="x")
+                      for jid in er.IDS}}
+    jobs = er.queue_jobs(found, {"jobs": list(JOBS.values())})
+    assert [j["id"] for j in jobs] == [jid for jid in er.IDS if jid != "2"]
+    assert all(j["unavailable"] == "Saved final not extractable: x" for j in jobs)

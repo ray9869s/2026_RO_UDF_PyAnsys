@@ -114,12 +114,12 @@ def test_source_hash_dedup_and_unavailable_leave_history_unchanged(tmp_path):
 
 
 def test_validation_containment(tmp_path):
-    root = workspace(tmp_path / CAMPAIGN)
+    root = workspace(tmp_path / CAMPAIGN, campaign=CAMPAIGN)
     assert contained(root, root / "jobs" / "1").is_relative_to(root)
     with pytest.raises(ValueError, match="Unsafe"):
         contained(root, root / ".." / "campaign_v3" / "runs")
     with pytest.raises(ValueError, match="overlaps"):
-        workspace(tmp_path / "mfbo3d" / CAMPAIGN)
+        workspace(tmp_path / "mfbo3d" / CAMPAIGN, campaign=CAMPAIGN)
 
 
 def test_acceptance_reports_raw_and_class_without_promotion():

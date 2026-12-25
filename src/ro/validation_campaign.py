@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import math
 import os
 import re
+import stat
 import uuid
 from collections import Counter
 from decimal import Decimal
@@ -34,9 +36,18 @@ R01_RECOVERY_CAMPAIGN = "vrec_20261216_r01"
 Q6_RECOVERY_CAMPAIGN = "vr6"
 # One throwaway evaluation through the real BO driver path. Never read by the searches.
 Q6_SMOKE_CAMPAIGN = "vr6s"
+# Extraction-only follow-up of the recovery: no CAD, mesh or solve; one diagnostic
+# extraction per verified final pair, in an isolated working copy.
+EXTRACT_RECOVERY_CAMPAIGN = "vrx"
 NEW_RECOVERY_CAMPAIGNS = (Q1_RECOVERY_CAMPAIGN, R01_RECOVERY_CAMPAIGN, Q6_RECOVERY_CAMPAIGN, RECOVERY_CAMPAIGN,
-                          Q6_SMOKE_CAMPAIGN)
+                          Q6_SMOKE_CAMPAIGN, EXTRACT_RECOVERY_CAMPAIGN)
 ALL_CAMPAIGNS = (CAMPAIGN, INIT_RECOVERY_CAMPAIGN, Q5_RECOVERY_CAMPAIGN, *NEW_RECOVERY_CAMPAIGNS)
+# Campaigns whose leaves may receive the validation membrane export (CP-A/B/C and
+# per-face fields). The Q6 roots run native extraction only; the orchestration
+# root holds no leaves. Anything else, including historical data, is refused.
+MEMBRANE_CAMPAIGNS = (CAMPAIGN, INIT_RECOVERY_CAMPAIGN, Q5_RECOVERY_CAMPAIGN, Q1_RECOVERY_CAMPAIGN,
+                      R01_RECOVERY_CAMPAIGN, EXTRACT_RECOVERY_CAMPAIGN)
+HISTORICAL_PARTS = {"ro_data", "campaign_v3", "mfbo3d", "meshstudy", "campaign_reextract_v2"}
 STANDARD = "max035_min006_cpg5_bl4_peel2_y1h020_bms034"
 FINE = STANDARD.removesuffix("034") + "020"
 HF_MESH = "max085_min006_cpg5_bl12s4_peel2"
@@ -114,14 +125,19 @@ def atomic_json(path, payload):
     os.replace(temporary, path)
 
 
-def workspace(path, *, campaign=CAMPAIGN):
+def queue_fingerprint(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def workspace(path, *, campaign):
+    """The canonical root of one named campaign. There is no default campaign."""
+    if campaign not in ALL_CAMPAIGNS:
+        raise ValueError(f"Unknown validation campaign: {campaign!r}")
     requested = Path(path).expanduser()
     resolved = requested.resolve()
     if not requested.is_absolute() or requested.name != campaign or resolved != requested:
         raise ValueError(f"Use an absolute, canonical, unlinked {campaign} directory: {path}")
-    if {"ro_data", "campaign_v3", "mfbo3d", "meshstudy", "campaign_reextract_v2"}.intersection(
-        part.casefold() for part in resolved.parts
-    ):
+    if HISTORICAL_PARTS.intersection(part.casefold() for part in resolved.parts):
         raise ValueError(f"Validation root overlaps historical data: {resolved}")
     if campaign == INIT_RECOVERY_CAMPAIGN and any(p.name.casefold() == CAMPAIGN for p in resolved.parents):
         raise ValueError(f"Initialization recovery root overlaps the production campaign: {resolved}")
@@ -147,6 +163,104 @@ def contained(root, path):
     if not path.is_relative_to(root) or path.resolve() != path or ".." in path.parts:
         raise ValueError(f"Unsafe validation output: {path}")
     return path
+
+
+FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def unlinked(root, path):
+    """No component from ``root`` down to ``path`` is a symlink, junction or other reparse point."""
+    current = Path(root)
+    for part in (Path(path).relative_to(root).parts if Path(path) != Path(root) else ()):
+        current = current / part
+        info = os.lstat(current)
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError(f"Linked or reparse-point path in a validation leaf: {current}")
+    info = os.lstat(root)
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError(f"Linked or reparse-point validation root: {root}")
+    return Path(path)
+
+
+def leaf_identity(job):
+    """(family, geo, mesh, run) a queue job may write, or None for a search."""
+    if job.get("kind") == "bo":
+        return None
+    if job.get("kind") in ("historical_extract", "travel_reference"):
+        return tuple(str(job.get("source_id") or "").split("/")[-4:]) if job.get("source_id") else None
+    family = job.get("family") or ("pillar" if job.get("group") == "Q5" else None)
+    return family, job.get("geo"), job.get("mesh"), job.get("run")
+
+
+def sealed_queue(root):
+    """A queue file whose fingerprint, campaign and source root identify ``root``."""
+    queue = read_object(root / "validation.queue.json")
+    given = queue.pop("fingerprint", None)
+    if not given or queue_fingerprint(queue) != given:
+        raise ValueError(f"Validation membrane export needs a sealed queue: {root}")
+    if queue.get("campaign_id") != root.name or Path(queue.get("source_root", "")) != root.parent:
+        raise ValueError(f"Queue campaign or source root does not identify {root}")
+    return dict(queue, fingerprint=given)
+
+
+def membrane_leaf(case_path, *, requested, data_root, outputs=()):
+    """Where a validation membrane export may be written. Raises ValueError otherwise.
+
+    The leaf must be ``<root>/jobs/<id>/aNN/d/runs/<family>/<geo>/<mesh>/<run>``
+    (or ``smoke/<id>/aNN/...``) under exactly one approved campaign root that is a
+    direct child of the source root its sealed queue records. The job must be in that
+    queue with the same leaf identity, its attempt must be the one the runner marked
+    running, ``RO_DATA_ROOT`` must be that attempt's ``d`` and no path component may
+    be a link or reparse point. Every output stays inside the leaf.
+    """
+    if requested is None or data_root is None:
+        raise ValueError("Validation membrane export requires an explicit case_path and RO_DATA_ROOT.")
+    leaf = Path(case_path)
+    if (not leaf.is_absolute() or ".." in Path(requested).parts or Path(requested) != leaf
+            or leaf.resolve() != leaf):
+        raise ValueError(f"Validation membrane export requires a canonical, unlinked leaf: {requested}")
+    names = {name.casefold() for name in ALL_CAMPAIGNS}
+    owners = [p for p in leaf.parents if p.name.casefold() in names]
+    if len(owners) != 1 or owners[0].name not in MEMBRANE_CAMPAIGNS:
+        raise ValueError("Validation membrane export requires an isolated validation leaf "
+                         f"of one of {MEMBRANE_CAMPAIGNS}: {leaf}")
+    root = workspace(owners[0], campaign=owners[0].name)
+    rel = leaf.relative_to(root).parts
+    if (len(rel) != 9 or rel[0] not in ("jobs", "smoke") or not re.fullmatch(r"a\d{2}", rel[2])
+            or rel[3:5] != ("d", "runs")):
+        raise ValueError(f"Unexpected validation leaf layout: {leaf}")
+    data = root.joinpath(*rel[:4])
+    if Path(data_root) != data:
+        raise ValueError(f"RO_DATA_ROOT {data_root} is not the leaf's attempt data root {data}")
+    unlinked(root, leaf)
+    queue = sealed_queue(root)
+    jid, attempt = rel[1], rel[2]
+    if rel[0] == "jobs":
+        job = next((j for j in queue["jobs"] if j["id"] == jid), None)
+        state = read_object(root / "validation.state.json")
+        if state.get("fingerprint") != queue["fingerprint"]:
+            raise ValueError(f"Queue and state of {root} differ")
+    else:
+        state = read_object(root / f"{jid}.state.json")
+        job = {"id": jid} if jid.startswith("smoke-") else None
+        if job is not None:
+            job = None if not state.get("fingerprint") else {**job, "kind": "smoke"}
+    entry = state.get("jobs", {}).get(jid, {})
+    directory = "/".join(rel[:3])
+    if (job is None or entry.get("status") != "running" or entry.get("attempt") != attempt
+            or not any(a.get("directory") == directory for a in entry.get("attempts", []))):
+        raise ValueError(f"No running validation job owns this leaf: {leaf}")
+    if job.get("kind") != "smoke" and leaf_identity(job) != tuple(rel[5:]):
+        raise ValueError(f"Leaf identity differs from queue job {jid}: {leaf}")
+    sealed = job.get("hashes") or (job.get("source") or {}).get("final_sha256")
+    if sealed is not None:
+        manifest = read_object(leaf / "manifest.json")
+        if [manifest.get(k) for k in FINAL_FIELDS] != list(sealed):
+            raise ValueError(f"Leaf manifest names another final pair than queue job {jid}: {leaf}")
+    for path in outputs:
+        contained(leaf, Path(path))
+    return dict(campaign=root.name, root=str(root), job_id=jid, attempt=attempt, kind=job.get("kind"),
+                queue_fingerprint=queue["fingerprint"])
 
 
 def historical_path(root, path):

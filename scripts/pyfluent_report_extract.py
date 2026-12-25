@@ -660,15 +660,15 @@ if __name__ == "__main__":
     report_path = staging_report_path(final_report_path)
     validation_export = os.environ.get("RO_VALIDATION_MEMBRANE") == "1"
     if validation_export:
-        from ro.validation_campaign import CAMPAIGN, contained, workspace
+        from ro.validation_campaign import membrane_leaf
         from ro.udf_constants import load_udf_membrane_constants_from_case
 
-        validation_root = next((p for p in Path(case_path).absolute().parents if p.name == CAMPAIGN), None)
-        if validation_root is None:
-            raise ValueError("Validation membrane export requires an isolated validation leaf.")
-        validation_root = workspace(validation_root)
-        for path in (case_path, final_case_file, final_data_file, final_report_path, report_path):
-            contained(validation_root, Path(path).absolute())
+        # Approved campaign, sealed queue, running attempt, leaf identity, no links;
+        # every output inside the leaf. See ro.validation_campaign.membrane_leaf.
+        validation_leaf = membrane_leaf(
+            case_path, requested=getattr(cfg, "case_path", None), data_root=os.environ.get("RO_DATA_ROOT"),
+            outputs=(final_case_file, final_data_file, post_path, final_report_path, report_path))
+        print("VALIDATION_LEAF", json.dumps(validation_leaf))
         case_constants = load_udf_membrane_constants_from_case(case_path)
         if (case_constants["b_perm"] != B_PERM_M_PER_S
                 or case_constants["c_inlet_ref"] != C_INLET_REF_MOL_PER_M3):

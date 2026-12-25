@@ -15,7 +15,7 @@ from pathlib import Path
 
 from mfbo import _common, job_queue, mesh_mfbo_case, mesh_study_case, solve_campaign_case, solve_mfbo_case
 from ro import mfbo_3d as bo
-from ro import q5_recovery
+from ro import extraction_recovery, q5_recovery
 from ro.q5_transcript import RECOVERY_ENV
 from ro.convergence_quality import evaluate_convergence_quality, metrics_from_summary_row
 from ro.geometry_registry import mfbo_pillar_n_active
@@ -222,6 +222,9 @@ class Worker:
         return contained(self.root, path)
 
     def phase(self, name, action, *, extra_gib=0):
+        if (self.job.get("kind") in extraction_recovery.EXTRACT_ONLY_KINDS
+                and name not in extraction_recovery.EXTRACT_ONLY_PHASES):
+            raise Blocked(f"Extraction-only job {self.job['id']} must not run phase {name}.")
         self.disk(extra_gib)
         job_queue.require_no_live_fluent(f"{self.job['id']}:{name}")
         self.phases.setdefault(name, []).append(dict(status="running", started=time.time()))
@@ -252,6 +255,8 @@ class Worker:
         return safe_copy(self.root, source, dest, **kwargs)
 
     def launch(self, script, args, *, discovery=False):
+        if self.job.get("kind") in extraction_recovery.EXTRACT_ONLY_KINDS:
+            raise Blocked(f"Extraction-only job {self.job['id']} must not launch {script}.")
         env = dict(os.environ, RO_DATA_ROOT=str(self.data))
         env.pop(RECOVERY_ENV, None)
         if self.q5_sources and script == "scripts/mfbo/mesh_mfbo_case.py":
@@ -396,7 +401,14 @@ class Worker:
         atomic_json(self.attempt / "resolved_settings.json", {"mesh": mesh_setup, "solver": setup, "mesh_manifest": info})
         return leaf, info, setup, retries, settle
 
-    def clone_solution(self, identity, *, expected=None):
+    def clone_solution(self, identity, *, expected=None, meta=None):
+        """Copy a verified final pair into this attempt's data root.
+
+        ``identity`` is ``<data root>/runs/<family>/<geo>/<mesh>/<run>`` relative to the
+        source root: ``campaign_v3/...`` or a recovery attempt's ``.../aNN/d/...``. The
+        mesh manifest is read from the same data root; ``meta`` names the geometry
+        metadata the solve used, when it is not the pregenerated ``mfbo3d`` one.
+        """
         source = self.source(identity)
         m, files, hashes = source_pair(source)
         if expected is not None and tuple(expected) != hashes:
@@ -422,12 +434,14 @@ class Worker:
             self.copy(source / "manifest.json", local_manifest)
         elif tuple(recorded.get(k) for k in ("final_case_sha256", "final_data_sha256")) != hashes:
             raise Blocked(f"Staged manifest refers to another solution: {local_manifest}")
-        mesh_source = self.source(f"{identity.split('/')[0]}/meshes/{family}/{geo}/{mesh}")
+        mesh_source = self.source("/".join([*identity.split("/")[:-5], "meshes", family, geo, mesh]))
         mesh_manifest = read_object(mesh_source / "manifest.json")
         if not m.get("mesh_sha256") or mesh_manifest.get("mesh_sha256") != m["mesh_sha256"]:
             raise Unavailable(f"Source run and mesh manifests have different mesh hashes: {source}")
         self.copy(mesh_source / "manifest.json", local_mesh / "manifest.json")
-        if geo.startswith("MFP_"):
+        if meta is not None:
+            self.copy(self.source(meta["path"]), local_g / Path(meta["path"]).name, expected=meta["sha256"])
+        elif geo.startswith("MFP_"):
             meta = self.source(f"mfbo3d/geometries/{family}/{geo}/{geo}_meta.json")
             self.copy(meta, local_g / meta.name)
         udf = source / UDF
@@ -556,15 +570,8 @@ class Worker:
     def verify_initialized_target(self, leaf, mesh_sha256):
         evidence = read_object(self.safe(self.attempt / "initialization.json"))
         manifest = read_object(leaf / "manifest.json")
-        udfs = evidence.get("udf_compatibility", {})
-        init = manifest.get("init_from", {})
-        hashes = [init.get("final_case_sha256"), init.get("final_data_sha256")]
-        if (evidence.get("source_id") != self.job["init_source"] or evidence.get("target_run") != str(leaf)
-                or init.get("run_id") != Path(self.job["init_source"]).name
-                or hashes != evidence.get("source_sha256") or manifest.get("mesh_sha256") != mesh_sha256
-                or manifest.get("u_target_ms") != 0.2 or manifest.get("p_gauge_pa") != PRESSURE
-                or manifest.get("udf_version") != UDF or sha256_file(leaf / UDF) != udfs.get("target_case_sha256")
-                or [manifest.get("final_case_sha256"), manifest.get("final_data_sha256")] == hashes):
+        if not extraction_recovery.initialized_target_matches(
+                evidence, manifest, sha256_file(leaf / UDF), self.job, leaf, mesh_sha256):
             raise Blocked(f"Target does not match the verified fresh initialization: {leaf}")
 
     def solve_v3(self):
@@ -993,7 +1000,77 @@ class Worker:
             return actual
         return evaluate
 
+    def extraction_only(self):
+        """Diagnostic extraction of a saved recovery final in an isolated working copy.
+
+        No CAD, mesh or solve: ``phase`` and ``launch`` refuse them for this kind. The
+        source leaf stays read-only; its pair is SHA-256 checked while it is copied,
+        the evidence sealed by ``prepare`` is compared first, and the copied pair is
+        removed after the receipt verifies (``copied_final_cleanup``).
+        """
+        j = self.job
+        if j.get("unavailable"):
+            raise Unavailable(j["unavailable"])
+        sealed = j["source"]
+        current = extraction_recovery.inspect_job(self.sources, j["id"])
+        if current != sealed:
+            raise Blocked(f"Source evidence of {j['id']} changed after preparation.")
+        local, copied = self.phase("copy_source", lambda: self.clone_solution(
+            sealed["source_id"], expected=sealed["final_sha256"], meta=sealed.get("geometry_meta")))
+        evidence = {}
+        for index, (path, digest) in enumerate(sorted(sealed["source_artifacts"].items())):
+            target = self.safe(self.attempt / "src" / f"{index:02d}_{Path(path).name}")
+            self.copy(self.source(path), target, expected=digest)
+            evidence[path] = target
+        native = read_object(evidence[sealed["native_record"]]) if j["group"] == "Q5" else None
+        if (report_binding_status(local) != "bound"
+                or not (local / "post/reports/validation_membrane.npz").is_file()):
+            self.phase("extract", lambda: self.extract(local, level=j.get("level")), extra_gib=3)
+        gate = native["manifest"].get("convergence_quality") if native else None
+        output = self.diagnostic_result(local, native_gate=gate)
+        if list(output["pair_sha256"]) != list(sealed["final_sha256"]):
+            raise Blocked(f"Extracted pair differs from the sealed source: {local}")
+        if not number(output["iterations"]) or output["iterations"] <= 0:
+            raise Blocked(f"No solver iterations recorded in the saved final: {local}")
+        if output["mesh_sha256"] != sealed["mesh_sha256"]:
+            raise Blocked(f"Extracted mesh identity differs from the solve: {local}")
+        for target in evidence.values():
+            output["artifacts"][str(target)] = sha256_file(target)
+        output["artifacts"][str(self.safe(local / UDF))] = sha256_file(local / UDF)
+        output["historical_solver_s"] = output["solver_s"]
+        output["recovery_extraction_s"] = output["extraction_s"]
+        output["mesh"] = sealed["mesh_manifest"]
+        if j["group"] == "Q1":
+            output["cad_provenance"] = sealed["cad_provenance"]
+        if j["group"] == "Q3":
+            output["initialization"] = sealed["initialization"]
+        if native:
+            m = native["manifest"]
+            shared = read_object(evidence[sealed["shared_mesh_manifest"]])
+            timing = read_object(evidence[sealed["cad_timing"]]) if sealed.get("cad_timing") else {}
+            output.update(native_acceptance=acceptance(m), native_cp_c_modulus=native["native_cp_c_modulus"],
+                          solver_s=number(m.get("solver_wall_time_s")),
+                          diagnostic_extraction_s=output["extraction_s"],
+                          extraction_s=number(m.get("extraction_wall_time_s")),
+                          mesh_s=number(shared.get("mesh_wall_time_s")),
+                          cad_s=number(timing.get("generate_wall_time_s")),
+                          mesh=shared, factors=sealed["factors"], stopping_bundle=sealed["level"],
+                          cad_source=sealed["cad_source"], cad_staging_s=sealed["cad_staging_s"])
+            output["historical_solver_s"] = output["solver_s"]
+            measured = [output[k] for k in ("cad_s", "mesh_s", "solver_s", "extraction_s")]
+            output["standardized_total_s"] = None if None in measured else sum(measured)
+            output["mesh_solve_extract_s"] = None if None in measured[1:] else sum(measured[1:])
+        output["extraction_recovery"] = dict(
+            sealed, extraction_campaign=self.root.name, extractor_revision=read_git_head(REPO),
+            copy_source_s=sum(p["wall_s"] for p in self.phases.get("copy_source", [])),
+            extraction_phase_s=sum(p["wall_s"] for p in self.phases.get("extract", [])),
+            staged_source=copied)
+        output["copied_final_cleanup"] = True
+        return output
+
     def run(self):
+        if self.job["kind"] == "extract_only":
+            return self.extraction_only()
         if self.job["kind"] in {"travel_reference", "historical_extract"}:
             return self.historical()
         if self.job["kind"] == "bo":

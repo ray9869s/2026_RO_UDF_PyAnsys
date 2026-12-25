@@ -232,7 +232,7 @@ done
 
 ### Windows pytest
 
-Several recovery tests write synthetic trees as deep as the real ones. The deepest is 183 characters below `tmp_path` (the orchestrator end-to-end test). The default Windows `tmp_path` (`C:\Users\<user>\AppData\Local\Temp\pytest-of-<user>\pytest-N\<test>`, about 95 characters) then exceeds MAX_PATH (WinError 3). Those tests fail up front and name the cause. Run the suite with a short basetemp that does not exist yet; pytest deletes an existing `--basetemp` directory.
+Several recovery tests write synthetic trees as deep as the real ones. The deepest is 224 characters below `tmp_path` (the extraction-only end-to-end test: a Q5 recovery leaf's extract attempt log). The default Windows `tmp_path` (`C:\Users\<user>\AppData\Local\Temp\pytest-of-<user>\pytest-N\<test>`, about 95 characters) then exceeds MAX_PATH (WinError 3). Those tests fail up front and name the cause. Run the suite with a short basetemp that does not exist yet; pytest deletes an existing `--basetemp` directory.
 
 ```bash
 mkdir -p /c/pt && BT=C:/pt/$(date -u +%m%d%H%M%S) && [ ! -e "$BT" ] && python -m pytest -q -p no:cacheprovider --basetemp="$BT"
@@ -273,3 +273,87 @@ python -B scripts/mfbo/validation_recovery.py prepare
 `retire-prepared` repeats the audit under the orchestrator lock. It renames only the stage roots from another revision into a new `C:/ro_data_mfbo/vr_retired_<UTC>/` and writes `retirement.json` (audit, moves, queue SHA-256). Nothing is deleted or edited. The production root, the smoke roots (`vr6s`, `vr6l`, `vr6h`) and the orchestration root stay where they are.
 
 `tests/test_validation_recovery_e2e.py` drives `main()` on one synthetic workspace through plan, preflight, prepare, the reloaded plan, run, status, an interruption in Q5 and in a Q6 search, refusal without `--resume`, resume and combine. Only the Windows host, Discovery and Fluent are replaced. It also covers the audit and retirement of a partial preparation from another revision.
+
+## Extraction-only recovery (`vrx`)
+
+**Root cause.** At `f0f17cf` the report worker allowed the validation membrane export (`RO_VALIDATION_MEMBRANE=1`: CP-A/B/C and per-face fields) only below a directory named exactly `validation_20261216`, and then called `workspace()` with that production name as its default campaign. Every recovery stage that asks for the export solved (Q1 2–8, Q3 17A/17B), solved natively (Q5 25/26B) or restaged (R01), and its extraction then stopped before Fluent with `ValueError: Validation membrane export requires an isolated validation leaf.` The job is recorded `failed` (`RuntimeError: extract exited 1`) and the solved leaf stays as it was. Q6 is not affected: its BO children run native extraction, and `child_env` removes `RO_VALIDATION_MEMBRANE`.
+
+**Guard.** `ro.validation_campaign.membrane_leaf` replaces the name test. An export is written only when all of these hold:
+
+- The leaf lies under exactly one campaign root listed in `MEMBRANE_CAMPAIGNS`: production, `vrec_20261216_q1`, `validation_20261216_init_recovery`, `validation_20261216_q5_recovery`, `vrec_20261216_r01` and `vrx`. Historical data, the Q6 roots, the orchestration root and nested campaign names are refused.
+- That root passes `workspace(root, campaign=root.name)`. `workspace()` no longer has a default campaign and refuses unknown names.
+- The root holds a sealed queue whose fingerprint verifies. The queue's `campaign_id` is the root name and its `source_root` is the root's parent, so an approved name elsewhere is refused.
+- The leaf is `jobs/<id>/aNN/d/runs/<family>/<geo>/<mesh>/<run>`.
+- The job is in the queue with the same leaf identity. Its state entry is `running` in that attempt, and `RO_DATA_ROOT` is that attempt's `d`.
+- For a job with sealed hashes, the leaf manifest names the same final pair.
+- No path component from the root to the leaf is a symlink, junction or reparse point. The requested `case_path` is the canonical leaf, with no `..`.
+- The final pair and every output directory stay inside the leaf.
+
+The report worker prints `VALIDATION_LEAF` with the identity it accepted.
+
+**Campaign.** `vrx` (`C:/ro_data_mfbo/vrx`) re-extracts saved finals. It never generates CAD, meshes or solves: `Worker.phase` allows only `copy_source` and `extract` for this kind, and `Worker.launch` refuses every script. The source roots are read-only.
+
+`prepare` runs only after every recovery stage is finished, meaning no job is pending, running or interrupted. A job whose recovery completed is left out, so it is never extracted twice. A Q1, Q3 or Q5 job is queued for extraction when all of the following hold:
+
+- Its state is `failed`.
+- `phases.json` shows a completed solve phase followed by a failed extraction phase and nothing after it.
+- The leaf's last extract attempt log contains the guard message.
+- `source_pair` verifies the final pair by SHA-256.
+- The manifest is finished: `stop_reason` set and iterations > 0, at 0.20 m/s and 6 MPa, with the validated UDF and a mesh hash. Its revision equals the stage queue's.
+- The case-local UDF equals the validated master patched for that velocity.
+- The attempt mesh manifest matches.
+
+Each stage adds its own requirements:
+
+- **Q1:** the resolved settings, the canonical `models/v3` mesh and the sealed CAD decision with its PMDB/meta hashes.
+- **Q3:** `initialization.json` must pass the same check as `verify_initialized_target`. That is the 0.15/0.25 m/s source hashes, the target UDF and the mesh.
+- **Q5:** `native.json` must name this pair and the shared mesh in `m/shared_mesh.json`, and the native reports must still match their hashes.
+
+Any other job is queued as `unavailable` with the reason. Examples are a failure for another reason, a hash mismatch or missing evidence.
+
+R01 is extracted from the sealed `campaign_v3` final, as the production queue records it.
+
+**Run.** `run` compares the evidence again; a changed job or stage stops the run. Each job then:
+
+1. copies the pair into its own attempt, with SHA-256 checked at both ends;
+2. copies its evidence files into `src/`;
+3. runs the report worker with the same diagnostics and native extraction window as the original stage, and the same acceptance;
+4. removes the copied pair once the receipt verifies (`copied_final_cleanup`).
+
+The working copy's `libudf` may be rebuilt by extraction. A resumed attempt does not copy it again; the final pair is re-hashed instead.
+
+Each receipt records the following:
+
+- `extraction_recovery`: source campaign, attempt, solver revision, recovery status, failure cause, extractor revision and copy/extraction wall time.
+- `historical_solver_s` and `recovery_extraction_s`.
+- For Q5, the native `solver_s`/`extraction_s` and `diagnostic_extraction_s`, together with factors, stopping bundle, shared mesh and CAD timing.
+
+Interruption and `--resume` work as in every other queue.
+
+```bash
+python -B scripts/mfbo/validation_20261216.py plan --extract-recovery
+python -B scripts/mfbo/validation_20261216.py preflight --extract-recovery --reserve-gib 80 --preferred-free-gib 100
+python -B scripts/mfbo/validation_20261216.py prepare --extract-recovery --reserve-gib 80 --preferred-free-gib 100
+python -B scripts/mfbo/validation_20261216.py run --extract-recovery --confirm-production --reserve-gib 80 --preferred-free-gib 100
+python -B scripts/mfbo/validation_20261216.py status --extract-recovery
+python -B scripts/mfbo/validation_20261216.py combine-final --extract-recovery
+```
+
+`EXTRACT_PREFLIGHT` lists each job's decision and reason, path budget, disk estimate and time estimate. The disk estimate is the largest copied pair, held only during its job. The time estimate is the mean measured extraction time of production analogs.
+
+**Combine.** `combine-final` checks that production still matches the sealed recovery plan, and that the plan and the stage queues are those `vrx` was prepared from. It takes each of the 87 jobs from exactly one place, in this order:
+
+1. `vrx`, for its 12 jobs;
+2. the recovery stage that owns the job;
+3. production.
+
+It writes `validation_summary.csv`, `validation_comparisons.json` and `final_provenance.json`, plus `q5_combined.json` when 25 and 26B completed, and all of them go into `vrx` only. Each job records:
+
+- the original campaign and status;
+- the solver campaign, revision, attempt and status;
+- the extraction campaign, extractor revision, attempt and status;
+- the source final hashes;
+- the numerical gates;
+- the receipt and its SHA-256.
+
+`tests/test_validation_isolation.py` runs the real report worker entry up to its Fluent launch for every approved leaf and every refusal. It also runs the `f0f17cf` worker against each recovery leaf to reproduce the refusal. `tests/test_extraction_recovery_e2e.py` runs the recovery with the `f0f17cf` guard, then `vrx` through prepare, interruption, refusal without `--resume`, resume, a SHA mismatch found while copying, and `combine-final`.

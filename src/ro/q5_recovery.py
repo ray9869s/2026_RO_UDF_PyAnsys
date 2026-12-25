@@ -189,8 +189,13 @@ def receipt_path(root, state, jid):
     return path
 
 
-def combine(root, source, queue, state, fidelity, verify):
-    """Use exactly six original and two recovery receipts. Write nothing here."""
+def combine(root, source, queue, state, fidelity, verify, *, extracted=None):
+    """Use exactly six original and two recovery receipts. Write nothing here.
+
+    ``extracted`` maps a recovered job to ``(base, state)`` of the extraction-only
+    campaign that extracted the saved native final again; its receipt keeps the
+    pair hashes of the Q5 recovery leaf, whose copy it removed after verification.
+    """
     if queue.get("campaign_id") != Q5_RECOVERY_CAMPAIGN or state.get("fingerprint") != queue["fingerprint"]:
         raise Blocked("Q5 recovery state mismatch.")
     origin = queue["q5_sources"]
@@ -204,6 +209,8 @@ def combine(root, source, queue, state, fidelity, verify):
             continue
         jid = job["id"]
         base, records = (root, state) if jid in IDS else (production, original)
+        if extracted and jid in extracted:
+            base, records = extracted[jid]
         path = receipt_path(base, records, jid)
         digest = sha256_file(path)
         if jid not in IDS and digest != origin["original_receipts"][jid]:
@@ -213,7 +220,9 @@ def combine(root, source, queue, state, fidelity, verify):
         mesh = r.get("mesh_sha256")
         manifest = read_object(contained(base, leaf / "manifest.json"))
         if (Path(r.get("leaf", "")) != leaf or r.get("factors") != job["factors"]
-                or manifest.get("mesh_sha256") != mesh or r.get("copied_final_cleanup")
+                or manifest.get("mesh_sha256") != mesh
+                or (r.get("copied_final_cleanup") and not (extracted and jid in extracted
+                    and r.get("extraction_recovery", {}).get("final_sha256") == r.get("pair_sha256")))
                 or r.get("stopping_bundle") != job["level"] or not r.get("pair_sha256")
                 or not r.get("artifacts") or not re.fullmatch(r"[a-f0-9]{64}", mesh or "")
                 or groups.setdefault(job["mesh_group"], mesh) != mesh):
