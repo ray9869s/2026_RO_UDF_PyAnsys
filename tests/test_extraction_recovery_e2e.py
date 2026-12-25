@@ -39,7 +39,7 @@ from test_validation_recovery_e2e import (  # noqa: F401  (fixture)
 )
 
 REPO = Path(__file__).resolve().parents[1]
-# Longest path below tmp_path: the Q5 recovery leaf's extract attempt log
+# Longest path below the test directory: the Q5 recovery leaf's extract attempt log
 # s/validation_20261216_q5_recovery/jobs/26B/a01/d/runs/.../<geo>__<mesh>__<run>__extract_attempt1.log
 EXTRACT_TREE = 224
 
@@ -150,7 +150,18 @@ def install(scripts, monkeypatch, tmp_path, extractor):
     return host
 
 
-def test_extraction_only_recovery_end_to_end(tmp_path, scripts, monkeypatch, capsys):
+def short_tmp(tmp_path_factory):
+    """A fresh directory directly below the basetemp (``e0``, ``e1``, ...).
+
+    ``tmp_path`` is named after the test (31 characters for these two), which with
+    EXTRACT_TREE leaves no room under the Windows 260-character limit even for a
+    short ``C:/pt/MMDDHHMMSS`` basetemp. The tree below it is unchanged.
+    """
+    return tmp_path_factory.mktemp("e")
+
+
+def test_extraction_only_recovery_end_to_end(tmp_path_factory, scripts, monkeypatch, capsys):
+    tmp_path = short_tmp(tmp_path_factory)
     require_path_room(tmp_path, EXTRACT_TREE)
     source = tmp_path / "s"
     production = build_source(source, monkeypatch)
@@ -323,11 +334,12 @@ def test_a_completed_recovery_job_is_not_extracted_again(tmp_path):
 F0F17CF = "f0f17cf93fea3367a8c8a1af5b5982aca2d30ddb"
 
 
-def test_all_twelve_finals_written_by_f0f17cf_are_extracted_once(tmp_path, scripts, monkeypatch, capsys):
+def test_all_twelve_finals_written_by_f0f17cf_are_extracted_once(tmp_path_factory, scripts, monkeypatch, capsys):
     """The recovery tree is written by the f0f17cf code itself; vrx reads it with this revision.
 
     Job 2 runs alone first (``--only 2``), then the rest; Job 2 is not extracted again.
     """
+    tmp_path = short_tmp(tmp_path_factory)
     require_path_room(tmp_path, EXTRACT_TREE)
     checkout, source = tmp_path / "f0", tmp_path / "s"
     subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", str(REPO), str(checkout)], check=True)
