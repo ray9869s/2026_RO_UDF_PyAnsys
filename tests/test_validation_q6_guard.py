@@ -175,11 +175,31 @@ def test_programming_error_in_guarded_run_is_not_a_cfd_failure(tmp_path, scripts
 
 
 def test_child_stage_failure_stays_a_cfd_failure(tmp_path, scripts, monkeypatch):
+    """A mesher that ran and failed (its record says FAILED) is a CFD stage failure of the design."""
+    worker, config, work, _ = make_q6(tmp_path, scripts, monkeypatch)
+
+    def failed_mesh(argv, **kwargs):
+        directory = Path(arg(argv, "--data-root")) / "meshes/pillar" / arg(argv, "--geo-id") / arg(argv, "--mesh-id")
+        atomic_json(directory / "mesh_run_record.json", {"status": "FAILED", "error": "volume meshing failed"})
+        return 1, False
+
+    monkeypatch.setattr(scripts["job_queue"], "_run_with_timeout", failed_mesh)
+    outcome = worker.evaluator(config, work)(config.initial_hf[0], "HF")
+    assert outcome.status == "execution_failed" and outcome.failure_class == "mesh"
+    assert absorbed_exception(outcome.status, outcome.failure_reason, outcome.failure_class) is None
+
+
+def test_child_failure_without_fluent_output_is_not_a_design_observation(tmp_path, scripts, monkeypatch):
+    """The adapter labels it infrastructure; without a confirmed cause it blocks instead of being recorded."""
     worker, config, work, _ = make_q6(tmp_path, scripts, monkeypatch)
     monkeypatch.setattr(scripts["job_queue"], "_run_with_timeout", lambda argv, **kwargs: (1, False))
-    outcome = worker.evaluator(config, work)(config.initial_hf[0], "HF")
-    assert outcome.status == "execution_failed" and outcome.failure_class is not None
-    assert absorbed_exception(outcome.status, outcome.failure_reason, outcome.failure_class) is None
+    design = config.initial_hf[0]
+    with pytest.raises(Blocked, match="without a confirmed cause") as caught:
+        worker.evaluator(config, work)(design, "HF")
+    assert caught.value.failure_class == "infrastructure_ambiguous"
+    parent = work / "e" / scripts["worker"].evaluation_token(design, "HF")
+    assert not (parent / "result.json").exists()
+    assert read_object(parent / "a01/evaluation_request.json")["phase"] == "infrastructure_blocked"
 
 
 @pytest.mark.parametrize("stage", ["mesh_mfbo_case.py", "solve_mfbo_case.py"])

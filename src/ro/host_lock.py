@@ -22,7 +22,9 @@ ORPHAN_GRACE_ENV = "RO_ORPHAN_GRACE_S"
 DEFAULT_ORPHAN_GRACE_S = 120.0
 ORPHAN_POLL_S = 10.0
 PROCESS_SCAN_ENV = "RO_PROCESS_SCAN"
-FLUENT_PROCESS_RE = re.compile(r"^(?:fluent|fl_mpi|cortex|fl\d).*\.exe$", re.IGNORECASE)
+# cx<version>.exe is Cortex (cx2510.exe): it can outlive a launch that failed
+# before a session existed, and must block the next job like any Fluent process.
+FLUENT_PROCESS_RE = re.compile(r"^(?:fluent|fl_mpi|cortex|cx\d|fl\d).*\.exe$", re.IGNORECASE)
 
 
 def host_lock_path() -> Path:

@@ -28,7 +28,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from mfbo import job_queue
-from ro import extraction_recovery, q5_recovery
+from ro import extraction_recovery, q5_recovery, seed3_recovery
 from ro import validation_recovery as recovery
 from mfbo.validation_worker import Worker, bo_config, disk_check, evaluation_token, verify_bo_reference
 from ro.host_lock import host_lock_path
@@ -40,7 +40,7 @@ from ro.validation_analysis import (
 )
 from ro.validation_campaign import (
     CAMPAIGN, EXTRACT_RECOVERY_CAMPAIGN, FINE, INIT_RECOVERY_CAMPAIGN, RECOVERY_CAMPAIGN, INIT_SOURCE_VELOCITIES, Q1_RECOVERY_CAMPAIGN, Q5_RECOVERY_CAMPAIGN,
-    Q6_RECOVERY_CAMPAIGN, R01_RECOVERY_CAMPAIGN, STANDARD, TARGET, UDF, UDF_SHA,
+    Q6_RECOVERY_CAMPAIGN, R01_RECOVERY_CAMPAIGN, SEED3_RECOVERY_CAMPAIGN, STANDARD, TARGET, UDF, UDF_SHA,
     Blocked, DiskBlocked, Unavailable, atomic_json,
     benchmark_inventory, contained, inventory_counts, plan, planned_root_text,
     historical_path, queue_fingerprint, r2_acceptance, read_object, resolved_sources, r4_sources, source_pair,
@@ -61,8 +61,9 @@ def utc_now():
 
 RECOVERY_FLAGS = {"q5_recovery": Q5_RECOVERY_CAMPAIGN, "init_recovery": INIT_RECOVERY_CAMPAIGN,
                   "q1_recovery": Q1_RECOVERY_CAMPAIGN, "r01_recovery": R01_RECOVERY_CAMPAIGN,
-                  "q6_recovery": Q6_RECOVERY_CAMPAIGN, "extract_recovery": EXTRACT_RECOVERY_CAMPAIGN}
-NEW_STAGES = {Q1_RECOVERY_CAMPAIGN, R01_RECOVERY_CAMPAIGN, Q6_RECOVERY_CAMPAIGN}
+                  "q6_recovery": Q6_RECOVERY_CAMPAIGN, "extract_recovery": EXTRACT_RECOVERY_CAMPAIGN,
+                  "seed3_recovery": SEED3_RECOVERY_CAMPAIGN}
+NEW_STAGES = {Q1_RECOVERY_CAMPAIGN, R01_RECOVERY_CAMPAIGN, Q6_RECOVERY_CAMPAIGN, SEED3_RECOVERY_CAMPAIGN}
 
 
 def campaign_id(args):
@@ -83,8 +84,8 @@ def host_only(args):
         raise ValueError(f"Historical source root must be canonical: {source}")
     if root == source or source.is_relative_to(root):
         raise ValueError("Validation output and historical source paths overlap.")
-    if campaign == EXTRACT_RECOVERY_CAMPAIGN and root.parent != source:
-        raise ValueError("The extraction recovery root must be a direct child of the source root.")
+    if campaign in (EXTRACT_RECOVERY_CAMPAIGN, SEED3_RECOVERY_CAMPAIGN) and root.parent != source:
+        raise ValueError(f"The {campaign} recovery root must be a direct child of the source root.")
     return root, source
 
 
@@ -251,12 +252,16 @@ def stage_plan(campaign, fidelity):
         return q5_recovery.recovery_plan(fidelity)
     if campaign == EXTRACT_RECOVERY_CAMPAIGN:
         return extraction_recovery.placeholder(fidelity)
+    if campaign == SEED3_RECOVERY_CAMPAIGN:
+        return seed3_recovery.seed3_plan(fidelity)
     return initialization_recovery_plan(fidelity)
 
 
 def stage_inputs(root, source, campaign, fidelity, args):
     """Read-only evidence for a new recovery stage. Returns (jobs, sealed inputs, problems)."""
     production, queue, state, key = recovery.production(source, queue_fingerprint)
+    if campaign == SEED3_RECOVERY_CAMPAIGN:
+        return seed3_inputs(root, source, fidelity, production, state, key)
     roster = recovery.roster_status(queue, state)
     stage = recovery.stage_for(campaign)
     inputs = dict(production_fingerprint=key, production_status={j: roster[j] for j in stage["ids"]})
@@ -278,6 +283,30 @@ def stage_inputs(root, source, campaign, fidelity, args):
         problems += [f"Pregenerated BO CAD missing or changed: {g}" for g in cad["missing_or_mismatched"]]
         inputs["superseded_production_q6"] = recovery.q6_production_evidence(production, state)
     budget = recovery.path_budget(production, state, fidelity, {stage["name"]: root})
+    inputs["path_budget"] = budget
+    problems += [f"Path budget exceeded: {name}" for name in budget["failed"]]
+    return jobs, inputs, problems
+
+
+def seed3_inputs(root, source, fidelity, production, state, key):
+    """Seed-3 searches 30/31 in their own root; the seed-2 searches of vr6 are verified and kept."""
+    jobs = seed3_recovery.seed3_plan(fidelity)
+    inputs = dict(production_fingerprint=key, target_lmh=str(TARGET), bo_reference_functions=verify_bo_reference())
+    problems = []
+    cad = bo_cad_preflight(source)
+    inputs["bo_cad"] = {k: cad[k] for k in ("required", "verified")}
+    problems += [f"Pregenerated BO CAD missing or changed: {g}" for g in cad["missing_or_mismatched"]]
+    try:
+        inputs["seed2"] = seed3_recovery.seed2_evidence(source, verify_receipt)
+        inputs["seed3_incident"] = seed3_recovery.seed3_incident(source)
+    except (Blocked, Unavailable, OSError, ValueError) as exc:
+        problems.append(str(exc))
+    for jid, job in zip(seed3_recovery.SEED3_IDS, jobs):
+        settings = job_settings(job)
+        inputs.setdefault("initial_designs", {})[jid] = dict(
+            method=job["method"], seed=job["seed"], hf=settings["resolved_initial_hf"],
+            lf=settings["resolved_initial_lf"])
+    budget = recovery.path_budget(production, state, fidelity, {"Q6": root})
     inputs["path_budget"] = budget
     problems += [f"Path budget exceeded: {name}" for name in budget["failed"]]
     return jobs, inputs, problems
@@ -361,6 +390,13 @@ def combine_final(root, source, queue, state, fidelity):
         if inputs["stages"][name] != dict(root=str(sroot), queue_fingerprint=squeue["fingerprint"],
                                           git_head=squeue["git_head"]):
             raise Blocked(f"Recovery stage {name} changed after the extraction recovery was prepared.")
+    # Seeds 3 (30, 31) come from their own root; the outage-contaminated vr6 searches are evidence only.
+    seed3_root, seed3_queue, seed3_state = seed3_recovery.sealed_seed3(source)
+    sealed3 = seed3_queue["recovery_inputs"]
+    if (sealed3["production_fingerprint"] != key
+            or sealed3["seed2"]["queue_fingerprint"] != inputs["stages"]["Q6"]["queue_fingerprint"]
+            or sealed3["seed2"] != seed3_recovery.seed2_evidence(source, verify_receipt)):
+        raise Blocked("Production or the seed-2 searches changed after the seed-3 recovery was prepared.")
     owner = {jid: stage["name"] for stage in recovery.STAGES for jid in stage["ids"]}
     extracted = {j["id"]: j for j in queue["jobs"]}
     if not set(extracted) <= set(extraction_recovery.IDS):
@@ -372,6 +408,8 @@ def combine_final(root, source, queue, state, fidelity):
         if jid in extracted:
             origin, base = "extraction_recovery", root
             entry = state.get("jobs", {}).get(jid, {"status": "pending"})
+        elif jid in seed3_recovery.SEED3_IDS:
+            origin, base, entry = "recovery:Q6-seed3", seed3_root, seed3_state["jobs"][jid]
         elif jid in owner:
             origin, (base, _, sstate) = f"recovery:{owner[jid]}", records[owner[jid]]
             entry = sstate["jobs"][jid]
@@ -421,6 +459,12 @@ def combine_final(root, source, queue, state, fidelity):
                        extraction_reason=entry.get("reason"))
         if job["group"] == "Q6" and r:
             row["search_integrity"] = r.get("bo", {}).get("search_integrity")
+            row["infrastructure"] = r.get("bo", {}).get("infrastructure")
+        if jid in seed3_recovery.SEED2_IDS:
+            row["seed2_evidence"] = sealed3["seed2"]["jobs"][jid]
+        if jid in seed3_recovery.SEED3_IDS:
+            row["superseded_attempt"] = dict(sealed3["seed3_incident"][jid], campaign=Q6_RECOVERY_CAMPAIGN)
+            row["excluded_from_scientific_comparison"] = [f"{Q6_RECOVERY_CAMPAIGN}/bo/{jid}"]
         provenance[jid] = row
     if list(provenance) != [j["id"] for j in pqueue["jobs"]] or len(results) != len(used):
         raise Blocked("Final combination does not hold every job exactly once.")
@@ -441,7 +485,10 @@ def combine_final(root, source, queue, state, fidelity):
         created_at=utc_now(), git_head=read_git_head(REPO), production_fingerprint=key,
         production_immutable=True, recovery_plan_sha256=inputs["recovery_plan_sha256"],
         extraction_queue_fingerprint=queue["fingerprint"], q5_combined=q5 is not None,
-        superseded_production_q6=sealed.get("superseded_production_q6"), counts=counts, jobs=provenance))
+        superseded_production_q6=sealed.get("superseded_production_q6"),
+        seed3_recovery=dict(root=str(seed3_root), queue_fingerprint=seed3_queue["fingerprint"],
+                            target_lmh=sealed3["target_lmh"], incident=sealed3["seed3_incident"]),
+        counts=counts, jobs=provenance))
     print("FINAL_COMBINED", json.dumps(counts))
     return 0
 
@@ -810,7 +857,9 @@ def run_queue(root, source, queue, args, *, smoke=False):
                 entry.update(status="unavailable" if isinstance(exc, Unavailable) else "blocked", reason=str(exc),
                              failure_class="infrastructure" if isinstance(exc, job_queue.QueueError) else
                              getattr(exc, "failure_class", None))
-                if isinstance(exc, job_queue.QueueError):
+                if isinstance(exc, job_queue.QueueError) or str(entry["failure_class"] or "").startswith("infrastructure"):
+                    # A license or process failure would repeat in every later job: stop the queue.
+                    print(f"{entry['status']} {j['id']}: {exc}")
                     errors = True
                     break
                 errors |= isinstance(exc, Blocked)
@@ -848,6 +897,8 @@ def parser():
     recovery.add_argument("--q1-recovery", action="store_true", help="Separate queue for Q1 jobs 2-8.")
     recovery.add_argument("--r01-recovery", action="store_true", help="Separate extraction-only queue for R01.")
     recovery.add_argument("--q6-recovery", action="store_true", help="Separate queue for fresh searches 28-31.")
+    recovery.add_argument("--seed3-recovery", action="store_true",
+                          help="Fresh seed-3 searches 30/31 in their own root (vr6 and its seed-2 searches are kept).")
     recovery.add_argument("--extract-recovery", action="store_true",
                           help="Extraction-only queue for the saved Q1/Q3/Q5 finals and R01 (no CAD, mesh or solve).")
     cli.add_argument("--q1-cad-root", help="Root holding geometries/pillar/<geo> of the recovered Q1 CAD "
@@ -954,7 +1005,8 @@ def main(argv=None):
         raise Blocked("Unexpected roster in the initialization recovery queue.")
     if args.q5_recovery and queue["jobs"] != q5_recovery.recovery_plan(fidelity):
         raise Blocked("Unexpected Q5 recovery jobs or settings.")
-    if campaign in (Q1_RECOVERY_CAMPAIGN, Q6_RECOVERY_CAMPAIGN) and queue["jobs"] != stage_plan(campaign, fidelity):
+    if campaign in (Q1_RECOVERY_CAMPAIGN, Q6_RECOVERY_CAMPAIGN, SEED3_RECOVERY_CAMPAIGN) and \
+            queue["jobs"] != stage_plan(campaign, fidelity):
         raise Blocked(f"Unexpected {campaign} jobs or settings.")
     if campaign == R01_RECOVERY_CAMPAIGN and queue["jobs"] != [queue["recovery_inputs"]["r01"]["job"]]:
         raise Blocked("Unexpected R01 recovery job.")
@@ -994,8 +1046,10 @@ def main(argv=None):
         _, current, problems = stage_inputs(root, source, campaign, fidelity, args)
         keys = {Q1_RECOVERY_CAMPAIGN: ("production_fingerprint", "q1_cad"),
                 R01_RECOVERY_CAMPAIGN: ("production_fingerprint", "r01"),
-                Q6_RECOVERY_CAMPAIGN: ("production_fingerprint", "bo_reference_functions", "bo_cad")}[campaign]
-        if problems or any(current[k] != sealed[k] for k in keys):
+                Q6_RECOVERY_CAMPAIGN: ("production_fingerprint", "bo_reference_functions", "bo_cad"),
+                SEED3_RECOVERY_CAMPAIGN: ("production_fingerprint", "bo_reference_functions", "bo_cad", "seed2",
+                                          "initial_designs")}[campaign]
+        if problems or any(current.get(k) != sealed.get(k) for k in keys):
             raise Blocked(f"{campaign} production evidence changed after preparation: {problems}")
     if campaign == EXTRACT_RECOVERY_CAMPAIGN:
         sealed = queue["recovery_inputs"]

@@ -39,8 +39,11 @@ Q6_SMOKE_CAMPAIGN = "vr6s"
 # Extraction-only follow-up of the recovery: no CAD, mesh or solve; one diagnostic
 # extraction per verified final pair, in an isolated working copy.
 EXTRACT_RECOVERY_CAMPAIGN = "vrx"
+# Fresh seed-3 searches (Jobs 30, 31) after the 2026-12-26 license outage. As short as
+# vr6, so every BO path has exactly the length the Q6 recovery already produced.
+SEED3_RECOVERY_CAMPAIGN = "vr7"
 NEW_RECOVERY_CAMPAIGNS = (Q1_RECOVERY_CAMPAIGN, R01_RECOVERY_CAMPAIGN, Q6_RECOVERY_CAMPAIGN, RECOVERY_CAMPAIGN,
-                          Q6_SMOKE_CAMPAIGN, EXTRACT_RECOVERY_CAMPAIGN)
+                          Q6_SMOKE_CAMPAIGN, EXTRACT_RECOVERY_CAMPAIGN, SEED3_RECOVERY_CAMPAIGN)
 ALL_CAMPAIGNS = (CAMPAIGN, INIT_RECOVERY_CAMPAIGN, Q5_RECOVERY_CAMPAIGN, *NEW_RECOVERY_CAMPAIGNS)
 # Campaigns whose leaves may receive the validation membrane export (CP-A/B/C and
 # per-face fields). The Q6 roots run native extraction only; the orchestration
@@ -78,6 +81,14 @@ class Blocked(RuntimeError):
 
 class DiskBlocked(Blocked):
     """Disk pressure stops the whole queue, including later independent jobs."""
+
+
+class InfrastructureBlocked(Blocked):
+    """A confirmed or ambiguous infrastructure failure. The whole queue stops; resume after host checks."""
+
+    def __init__(self, message, failure_class="infrastructure"):
+        super().__init__(message)
+        self.failure_class = failure_class
 
 
 class Unavailable(RuntimeError):

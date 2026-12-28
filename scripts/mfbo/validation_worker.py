@@ -19,10 +19,14 @@ from ro import extraction_recovery, q5_recovery
 from ro.q5_transcript import RECOVERY_ENV
 from ro.convergence_quality import evaluate_convergence_quality, metrics_from_summary_row
 from ro.geometry_registry import mfbo_pillar_n_active
+from ro.infrastructure_failure import (
+    AMBIGUOUS, INFRASTRUCTURE, InfrastructureFailure, classify_stage_failure, stage_transcripts,
+)
 from ro.init_from import resolve_init_from_leaf
 from ro.leaf_disk import release_after_pass
 from ro.mesh_spec import read_git_head
 from ro.pillar_cad import write_generate_timing
+from ro.process_ownership import AttemptProcesses, cleanup_problem
 from ro.mfbo_adapter import (
     PillarDesign, mesh_id_for_settings, record_from_leaves,
 )
@@ -40,7 +44,7 @@ from ro.validation_search import (
 )
 from ro.validation_campaign import (
     BASE, BO_REFERENCE, FINE, HF_SECONDS, INIT_SOURCE_VELOCITIES, PRESSURE, STANDARD, TRAVEL_HEAD, UDF, UDF_SHA,
-    Blocked, DiskBlocked, Unavailable, acceptance, atomic_json, contained,
+    Blocked, DiskBlocked, InfrastructureBlocked, Unavailable, acceptance, atomic_json, contained,
     historical_path, initialization_source_id, number, r2_acceptance, read_object, read_wide, source_pair,
 )
 
@@ -59,6 +63,26 @@ def child_env(env, data_root):
         result.pop(var, None)
     result["RO_DATA_ROOT"] = Path(data_root).as_posix()
     return result
+
+
+# Consecutive confirmed infrastructure failures before a search stops in a recoverable
+# blocked state (the native backoff waits between them). Bounded, never zero.
+INFRA_LIMIT_ENV = "RO_INFRA_MAX_FAILURES"
+DEFAULT_INFRA_LIMIT = 3
+STAGE_ARTIFACTS = {"mesh_mfbo_case.py": "mesh", "solve_mfbo_case.py": "final", "reextract_runs.py": None}
+
+
+def infrastructure_limit():
+    text = os.environ.get(INFRA_LIMIT_ENV, "")
+    value = int(text) if text.strip() else DEFAULT_INFRA_LIMIT
+    if not 1 <= value <= 10:
+        raise ValueError(f"{INFRA_LIMIT_ENV} must be 1..10, got {text!r}.")
+    return value
+
+
+def process_watch(markers):
+    """The process observer of one stage child (replaced in tests)."""
+    return AttemptProcesses(markers=markers)
 
 
 def evaluation_token(point, fidelity):
@@ -837,7 +861,10 @@ class Worker:
         finally:
             elapsed = read_object(work / "validation_elapsed.json").get("segments_s", [])
             atomic_json(work / "validation_elapsed.json", {"segments_s": [*elapsed, time.time()-start]})
-        if result.get("stopped") or result.get("stop_reason") == "infrastructure":
+        if result.get("stop_reason") == "infrastructure":
+            raise InfrastructureBlocked(f"Search paused: infrastructure (native backoff cap reached); "
+                                        f"{self.infrastructure_summary(work)}")
+        if result.get("stopped"):
             raise Blocked(f"Search paused: {result.get('stop_reason')}")
         journal = read_object(work / "validation_history.json")
         history = journal.get("history", [])
@@ -848,7 +875,7 @@ class Worker:
                        measured_workstation_s=sum(read_object(work / "validation_elapsed.json")["segments_s"]),
                        initial_hf=[asdict(p) for p in config.initial_hf],
                        initial_lf=[asdict(p) for p in config.initial_lf] if j["method"] == "mfbo" else [],
-                       search_integrity=integrity)
+                       search_integrity=integrity, infrastructure=self.infrastructure_summary(work))
         atomic_json(work / "validation_bo_summary.json", summary)
         if not integrity["completed"]:
             raise SearchIncomplete(integrity["status"], f"BO {j['id']} is not a completed search: "
@@ -856,6 +883,67 @@ class Worker:
         return {"bo": summary, "history": str(work / "validation_history.json"),
                 "artifacts": {str(work / f): sha256_file(work / f)
                               for f in ("validation_history.json","validation_bo_summary.json")}}
+
+    # -- infrastructure incidents ------------------------------------------------
+    def infrastructure_incident(self, work, token, design, fidelity, data, exc):
+        """Record a confirmed infrastructure failure; stop the search when the bounded limit is reached.
+
+        The attempt's stage time is recorded here and never charged to the BO
+        budget (the design is not absorbed). The native backoff wait is in
+        the search's own ``infrastructure.json``.
+        """
+        ledger_path = self.safe(work / "infrastructure_incidents.json")
+        ledger = read_object(ledger_path) or {"incidents": [], "resolved": []}
+        stages = json.loads((data / "external_stage_execution.json").read_text(encoding="utf-8")) if \
+            (data / "external_stage_execution.json").is_file() else []
+        stages = stages if isinstance(stages, list) else []
+        self._infra_streak = getattr(self, "_infra_streak", 0) + 1
+        limit = infrastructure_limit()
+        incident = dict(token=token, design=asdict(design), fidelity=fidelity, attempt=str(data), at=time.time(),
+                        error=str(exc), evidence=str(data / "infrastructure_failure.json")
+                        if (data / "infrastructure_failure.json").is_file() else None,
+                        consumed_s=sum(float(e.get("controller_wall_s") or 0) for e in stages),
+                        streak=self._infra_streak, limit=limit, excluded_from_budget=True)
+        ledger["incidents"].append(incident)
+        atomic_json(ledger_path, ledger)
+        if self._infra_streak >= limit:
+            history = read_object(work / "validation_history.json").get("history", [])
+            atomic_json(self.safe(work / "pending_candidate.json"), dict(
+                token=token, design=asdict(design), fidelity=fidelity, history_steps=len(history), at=time.time()))
+            raise InfrastructureBlocked(
+                f"BO {self.job['id']}: {self._infra_streak} consecutive infrastructure failures (limit {limit}) at "
+                f"{asdict(design)} {fidelity}: {exc}. Candidate and optimizer state are kept; resume after the "
+                "license service is confirmed.") from exc
+
+    def require_pending_candidate(self, work, token):
+        """After an infrastructure stop, the first evaluation must be the same candidate."""
+        pending = read_object(work / "pending_candidate.json") if (work / "pending_candidate.json").is_file() else {}
+        if not pending:
+            return
+        history = read_object(work / "validation_history.json").get("history", [])
+        if len(history) == pending.get("history_steps") and token != pending.get("token"):
+            raise Blocked(f"BO {self.job['id']} resumed with another candidate ({token}) than the one stopped by "
+                          f"infrastructure ({pending.get('token')}).")
+
+    def resolve_pending_candidate(self, work, token):
+        self._infra_streak = 0
+        path = work / "pending_candidate.json"
+        if path.is_file() and read_object(path).get("token") == token:
+            ledger_path = self.safe(work / "infrastructure_incidents.json")
+            ledger = read_object(ledger_path) or {"incidents": [], "resolved": []}
+            ledger.setdefault("resolved", []).append({**read_object(path), "resolved_at": time.time()})
+            atomic_json(ledger_path, ledger)
+            path.unlink()
+
+    def infrastructure_summary(self, work):
+        ledger = read_object(work / "infrastructure_incidents.json") if \
+            (work / "infrastructure_incidents.json").is_file() else {}
+        native = read_object(work / "infrastructure.json") if (work / "infrastructure.json").is_file() else {}
+        incidents = ledger.get("incidents", [])
+        return dict(incidents=len(incidents), consumed_s=sum(i.get("consumed_s", 0) for i in incidents),
+                    native_wait_s=native.get("infrastructure_wall_s", 0.0), charged_to_budget_s=0.0,
+                    pending=read_object(work / "pending_candidate.json") if
+                    (work / "pending_candidate.json").is_file() else None)
 
     def receipt_rows(self, work, history):
         """Every journal row must match its committed evaluation receipt."""
@@ -873,6 +961,7 @@ class Worker:
     def evaluator(self, config, work):
         def evaluate(design, fidelity):
             token = evaluation_token(design, fidelity)
+            self.require_pending_candidate(work, token)
             parent = self.safe(work / "e" / token)
             request = {"design": asdict(design), "fidelity": fidelity, "seed": config.seed, "method": config.method}
             record = parent / "result.json"
@@ -893,7 +982,7 @@ class Worker:
             occupied = sorted(child for child in parent.glob("a*") if child.is_dir())
             external_stage_execution = []
             data = occupied[-1] if occupied else self.safe(parent / "a01")
-            g, _, leaf = paths(data, "pillar", geo, mesh, run)
+            g, mesh_dir_path, leaf = paths(data, "pillar", geo, mesh, run)
             actual = None
             if leaf.is_dir():
                 if report_binding_status(leaf) == "bound":
@@ -912,7 +1001,7 @@ class Worker:
                 if prior.get("phase") in ("evaluating", "controller_error") and not self.retry_incomplete:
                     raise Blocked(f"Interrupted BO evaluation lacks a terminal receipt ({prior.get('phase')}): {data}")
                 data = self.safe(parent / f"a{len(occupied)+1:02d}")
-                g, _, leaf = paths(data, "pillar", geo, mesh, run)
+                g, mesh_dir_path, leaf = paths(data, "pillar", geo, mesh, run)
             if actual is None:
                 self.disk(5)
                 historical = self.source(f"mfbo3d/geometries/pillar/{geo}")
@@ -936,11 +1025,15 @@ class Worker:
                     argv, = args
                     kwargs.pop("check", None)
                     kwargs["env"] = child_env(kwargs.get("env"), data)
-                    started = time.perf_counter()
-                    code, timed_out, error = None, False, None
+                    script = Path(argv[1]).name
+                    log = Path(getattr(kwargs.get("stdout"), "name", "") or "") if kwargs.get("stdout") else None
+                    started, wall_started = time.perf_counter(), time.time()
+                    code, timed_out, error, cleanup = None, False, None, None
+                    watch = process_watch([data.as_posix(), str(data)])
                     try:
-                        code, timed_out = job_queue._run_with_timeout(argv, timeout_s=None, **kwargs)
-                        return subprocess.CompletedProcess(argv, code if not timed_out else 75)
+                        watch.start()
+                        code, timed_out = job_queue._run_with_timeout(argv, timeout_s=None, on_start=watch.attach,
+                                                                      **kwargs)
                     except BaseException as exc:
                         # No return code: the child never ran or the controller failed
                         # around it. The driver would report DriverFailed(stage, None),
@@ -949,22 +1042,74 @@ class Worker:
                         faults.append(exc)
                         raise
                     finally:
-                        external_stage_execution.append({"script": Path(argv[1]).name, "returncode": code,
+                        cleanup = watch.finish()
+                        external_stage_execution.append({"script": script, "returncode": code,
                                                          "controller_wall_s": time.perf_counter()-started,
+                                                         "started_utc": wall_started, "process_cleanup": cleanup,
                                                          **({"error": error} if error else {})})
                         atomic_json(data / "external_stage_execution.json", external_stage_execution)
+                    problem = cleanup_problem(cleanup)
+                    if problem:
+                        exc = InfrastructureBlocked(f"BO {self.job['id']} {token} {script}: {problem}. "
+                                                    "The queue is blocked; inspect the host before --resume.")
+                        interrupted.append(exc)
+                        raise exc
+                    code = code if not timed_out else 75
+                    if code != 0:
+                        if hasattr(kwargs.get("stdout"), "flush"):
+                            kwargs["stdout"].flush()
+                        kind = STAGE_ARTIFACTS.get(script)
+                        artifacts = (sorted(Path(mesh_dir_path).glob("*.msh.h5")) if kind == "mesh" else
+                                     sorted(leaf.glob("*_final.*.h5")) if kind == "final" else [])
+                        found = classify_stage_failure(
+                            stage_transcripts(data, since=wall_started, extra=[log] if log else []),
+                            returncode=code, artifacts=artifacts)
+                        if found:
+                            found.update(stage=script, token=token, design=asdict(design), fidelity=fidelity,
+                                         attempt=data.name, controller_wall_s=time.perf_counter()-started,
+                                         process_cleanup=cleanup)
+                            atomic_json(data / "infrastructure_failure.json", found)
+                            message = (f"{script} {found['kind']} failure ({found['signatures'][0]['signature']}): "
+                                       f"{found['signatures'][0]['line']}")
+                            if found["kind"] == AMBIGUOUS:
+                                exc = InfrastructureBlocked(
+                                    f"BO {self.job['id']} {token} {message}; a finished artifact exists, so it is "
+                                    "neither retried nor recorded. Review before --resume.",
+                                    failure_class="infrastructure_ambiguous")
+                                interrupted.append(exc)
+                                raise exc
+                            raise InfrastructureFailure(message, found)
+                    return subprocess.CompletedProcess(argv, code)
 
                 drivers = guard_drivers(make_drivers(data, runner=guarded_run), faults)
                 try:
                     actual = bo.LiveEvaluator(data, config.fidelity_settings, BASE, config.d_f_mm, drivers,
                                               geometry=bo.GEOMETRY_PREGENERATED)(design, fidelity)
+                    if interrupted:
+                        raise interrupted[0]
+                    if (actual.status == bo.STATUS_EXECUTION_FAILED and actual.failure_class == INFRASTRUCTURE
+                            and not faults):
+                        # The adapter's own label: the stage left no Fluent output, and no license
+                        # signature confirmed the cause. Not a design observation; not retried blindly.
+                        atomic_json(data / "infrastructure_failure.json", dict(
+                            kind=AMBIGUOUS, source="adapter_label", failure_reason=actual.failure_reason,
+                            token=token, design=asdict(design), fidelity=fidelity, attempt=data.name))
+                        atomic_json(data / "evaluation_request.json", {**started_request,
+                                    "phase": "infrastructure_blocked", "failure_class": "infrastructure_ambiguous",
+                                    "error": actual.failure_reason, "ended": time.time()})
+                        raise InfrastructureBlocked(
+                            f"BO {self.job['id']} {token} {fidelity}: the stage failed without Fluent output and "
+                            f"without a confirmed cause ({actual.failure_reason}); it is not recorded as a design "
+                            "failure. Review the attempt before --resume.", failure_class="infrastructure_ambiguous")
                 except bo.InfrastructureUnavailable as exc:
-                    # The native backoff calls this evaluator again; that call opens a new attempt.
+                    if interrupted:  # an unproven process or an ambiguous failure blocks; it is never retried
+                        raise interrupted[0] from exc
+                    # Nothing is recorded for the design. The native backoff calls this
+                    # evaluator again (a new attempt) unless the bounded limit is reached.
                     atomic_json(data / "evaluation_request.json", {**started_request, "phase": "infrastructure_retry",
-                                "error": str(exc), "ended": time.time()})
+                                "failure_class": INFRASTRUCTURE, "error": str(exc), "ended": time.time()})
+                    self.infrastructure_incident(work, token, design, fidelity, data, exc)
                     raise
-                if interrupted:
-                    raise interrupted[0]
                 absorbed = absorbed_exception(actual.status, actual.failure_reason, actual.failure_class)
                 if faults or absorbed:
                     kind = fault_class(faults[0]) if faults else absorbed_fault_class(absorbed)
@@ -973,7 +1118,7 @@ class Worker:
                                 "failure_class": kind, "error": reason, "ended": time.time()})
                     message = f"BO {self.job['id']} {token} {fidelity} was not a CFD result ({kind}): {reason}"
                     if kind == "infrastructure":
-                        raise Blocked(message) from (faults[0] if faults else None)
+                        raise InfrastructureBlocked(message) from (faults[0] if faults else None)
                     raise ControllerError(message) from (faults[0] if faults else None)
             if actual.reused_existing:
                 raise Blocked(f"Unexpected evaluation reuse: {leaf}")
@@ -997,6 +1142,7 @@ class Worker:
                                  "controller_stage_execution": str(data / "external_stage_execution.json")})
             atomic_json(data / "evaluation_request.json", {**read_object(data / "evaluation_request.json"),
                         "phase": "recorded", "ended": time.time()})
+            self.resolve_pending_candidate(work, token)
             return actual
         return evaluate
 

@@ -293,7 +293,7 @@ The report worker prints `VALIDATION_LEAF` with the identity it accepted.
 
 **Campaign.** `vrx` (`C:/ro_data_mfbo/vrx`) re-extracts saved finals. It never generates CAD, meshes or solves: `Worker.phase` allows only `copy_source` and `extract` for this kind, and `Worker.launch` refuses every script. The source roots are read-only.
 
-`prepare` runs only after every recovery stage is finished, meaning no job is pending, running or interrupted. A job whose recovery completed is left out, so it is never extracted twice. A Q1, Q3 or Q5 job is queued for extraction when all of the following hold:
+`prepare` runs only after every recovery stage that feeds an extraction is finished, meaning no job is pending, running or interrupted. The Q6 stage only needs its sealed queue: its searches never feed an extraction, and its seed-3 jobs are replaced in `vr7` (below). A job whose recovery completed is left out, so it is never extracted twice. A Q1, Q3 or Q5 job is queued for extraction when all of the following hold:
 
 - Its state is `failed`.
 - `phases.json` shows a completed solve phase followed by a failed extraction phase and nothing after it.
@@ -347,8 +347,11 @@ python -B scripts/mfbo/validation_20261216.py combine-final --extract-recovery
 **Combine.** `combine-final` checks that production still matches the sealed recovery plan, and that the plan and the stage queues are those `vrx` was prepared from. It takes each of the 87 jobs from exactly one place, in this order:
 
 1. `vrx`, for its 12 jobs;
-2. the recovery stage that owns the job;
-3. production.
+2. `vr7`, for the seed-3 searches 30 and 31;
+3. the recovery stage that owns the job (`vr6` keeps 28 and 29);
+4. production.
+
+`combine-final` refuses until `vr7` is prepared and finished, and until the seed-2 receipts and summaries still match what `vr7` sealed. The result is 71 production records, 12 extraction-only records, 2 seed-2 searches and 2 seed-3 searches.
 
 It writes `validation_summary.csv`, `validation_comparisons.json` and `final_provenance.json`, plus `q5_combined.json` when 25 and 26B completed, and all of them go into `vrx` only. Each job records:
 
@@ -360,3 +363,45 @@ It writes `validation_summary.csv`, `validation_comparisons.json` and `final_pro
 - the receipt and its SHA-256.
 
 `tests/test_validation_isolation.py` runs the real report worker entry up to its Fluent launch for every approved leaf and every refusal. It also runs the `f0f17cf` worker against each recovery leaf to reproduce the refusal. `tests/f0f17cf_recovery_driver.py` runs the recovery in a `git clone --shared` checkout of `f0f17cf`, so the stage metadata is written by the running revision's own code. The run manifests and case UDFs come from the real solver functions; only Fluent, Discovery and the host are replaced. `tests/test_extraction_recovery_e2e.py` extracts all 12 jobs from that tree (Job 2 first, alone) and combines 87 records. It also runs the recovery with the `f0f17cf` guard in process, then `vrx` through prepare, interruption, refusal without `--resume`, resume, a SHA mismatch found while copying, and `combine-final`.
+
+## License outage of 2026-12-26 and the seed-3 recovery (`vr7`)
+
+**Incident.** The workstation's Ethernet failed on 2026-12-26 and was restored on 2026-12-28. Between 15:31:04 and 16:52:57 every Fluent launch of the seed-3 searches (Jobs 30, 31 in `vr6`) printed `Connected License Server List: <Shared_Web_License_Server>` and then `Unexpected license problem; exiting.` Job 30 recorded 28 evaluations and Job 31 recorded 32, every one `execution_failed`, with no final pair. Both ended `failed` (`no_cfd_observation`). 60 `cx2510.exe` processes were left behind. The seed-2 searches (28, 29) had finished before the outage, with no license-affected evaluation.
+
+**Why it cascaded.** The mesher child exited non-zero. The adapter recorded the design as `execution_failed`; with no Fluent output in the mesh directory it labelled it `infrastructure`. `LiveEvaluator` escalates `infrastructure` to the native backoff only for a CAD leaf (`/geometries/`), so the row was absorbed as a design observation and the optimizer proposed the next candidate. `tests/f0f17cf_recovery_driver.py` reproduces this with the `f0f17cf` code: the outage injected into Jobs 30 and 31 gives exactly 28 and 32 failed observations. The orphans were not seen: the live-Fluent check (`ro.host_lock.FLUENT_PROCESS_RE`) did not match `cx2510.exe`, and a launch that fails before PyFluent has a session prints no `FLUENT_LAUNCH` line to clean up from.
+
+**Detection.** `ro.infrastructure_failure` reads a failed stage's own output: its driver log and the transcript-like files written in its attempt since it started. Only explicit failure messages count: `Unexpected license problem`, `FlexNet Licensing error`, license checkout failures, no license available, license server unreachable and license lost. A transcript that only names the license server is normal. A signature next to a finished artifact of that stage (a mesh file for the mesher, the final pair for the solve, which also runs the native extraction) is ambiguous. A stage that left no Fluent output and no signature (the adapter's `infrastructure` label) is ambiguous too.
+
+**Response in the BO searches** (`Worker.evaluator`; the native optimizer is unchanged, and `verify_bo_reference` still passes):
+
+| Outcome | Recorded as a design observation | Retried | Queue |
+|---|---|---|---|
+| CFD failure: geometry, mesh, solver, numerical | yes, as before | no | continues |
+| Controller exception | no (`ControllerError`) | no | continues |
+| Confirmed license failure | no | yes: the native backoff (300, 600, 1200 s, capped at 7200 s), at most `RO_INFRA_MAX_FAILURES` consecutive failures (default 3, 1..10) | stops after the limit |
+| Ambiguous | no | no | stops |
+| Process of unproven ownership, or a survivor | no | no | stops |
+
+A confirmed failure writes `infrastructure_failure.json` (signature lines, transcript hashes, stage, controller time, process cleanup) in its attempt. It adds an entry to `bo/<id>/infrastructure_incidents.json` with the consumed time, which is excluded from the budget. The design is not absorbed, so the acquisition model never sees it and nothing is charged; the native wait is in `infrastructure.json`. At the limit, the search raises `InfrastructureBlocked`, writes `pending_candidate.json` and the queue stops (`blocked`, `infrastructure`). `--resume` continues from the journal; the first evaluation must be that candidate, or the search blocks. The receipt's `bo.infrastructure` reports incidents, consumed time, native wait and `charged_to_budget_s = 0`.
+
+**Processes.** `ro.process_ownership.AttemptProcesses` observes each stage child while it runs (every second for 3 minutes, then every 30 s). It records descendants by `(pid, creation time)`, so lineage survives a launcher that exits. After the child exits it stops what the attempt left behind and verifies they are gone. A process is the attempt's when it is new since the attempt started and either descends from the child or names the attempt's data root in its command line. A reused PID has another creation time and is never killed. A new Fluent-family process without that evidence, a survivor or an unreadable process table blocks the queue. Nothing is killed by executable name. `cx<version>.exe` now also counts as a live Fluent process before every stage.
+
+**Seed-3 recovery.** `vr6` is kept as it is. `--seed3-recovery` prepares `C:/ro_data_mfbo/vr7` with only Jobs 30 (HF-only BO, seed 3) and 31 (MFBO, seed 3): the original seed-3 initial designs, the unchanged protocol and the fixed target 24.3895015837008 LMH. `prepare` seals:
+
+- the verified seed-2 receipts, history and summary hashes and their facts (evaluations, valid HF/LF, best feasible HF, cumulative HF-eq);
+- the seed-3 incident (evaluation directories, license-affected, final pairs), marked excluded from scientific comparison;
+- the resolved initial designs, pregenerated CAD and the path budget (`vr7` is as long as `vr6`).
+
+`run` compares the seed-2 evidence again.
+
+```bash
+python -B scripts/mfbo/validation_20261216.py plan --seed3-recovery
+python -B scripts/mfbo/validation_20261216.py preflight --seed3-recovery --reserve-gib 80 --preferred-free-gib 100
+python -B scripts/mfbo/validation_20261216.py prepare --seed3-recovery --reserve-gib 80 --preferred-free-gib 100
+python -B scripts/mfbo/validation_20261216.py run --seed3-recovery --confirm-production --reserve-gib 80 --preferred-free-gib 100
+python -B scripts/mfbo/validation_20261216.py status --seed3-recovery
+```
+
+After an infrastructure stop, check the license service with a real Fluent session, then rerun with `--resume`.
+
+Tests: `tests/test_validation_infrastructure.py` covers classification, the evaluator per stage, the bounded stop and resume (same trajectory and charged budget as without the outage), process ownership with PID reuse, and seed-2/seed-3 evidence. `tests/test_extraction_recovery_e2e.py` reproduces the outage with `f0f17cf`, runs `vrx`, then `vr7` through an outage, a stop after three launches of one candidate, `--resume`, and `combine-final` with 87 unique records.

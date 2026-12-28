@@ -66,12 +66,21 @@ def stage_records(source, stage):
     return root, dict(queue, fingerprint=key), state
 
 
+# Stages whose jobs never feed an extraction. Q6 holds the BO searches: their seed-3 jobs are
+# replaced in their own root after the license outage, so their state does not gate extraction.
+# The sealed queue is still required, and the final combination verifies the seed-2 receipts.
+INDEPENDENT_STAGES = ("Q6",)
+
+
 def recovery_finished(source):
-    """Every stage of the recovery ran and none of its jobs is pending, running or interrupted."""
+    """Every stage of the recovery ran; no extraction-relevant job is pending, running or interrupted."""
     records = {}
     for name, stage in stages().items():
         root, queue, state = stage_records(source, stage)
         active = {jid: e.get("status") for jid, e in state.get("jobs", {}).items() if e.get("status") in ACTIVE}
+        if name in INDEPENDENT_STAGES:
+            records[name] = (root, queue, state)
+            continue
         if active or set(state.get("jobs", {})) != set(stage["ids"]):
             raise Blocked(f"Recovery stage {name} is not finished: {active or 'no state'}")
         records[name] = (root, queue, state)

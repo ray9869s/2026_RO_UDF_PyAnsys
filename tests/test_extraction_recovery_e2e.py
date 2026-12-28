@@ -6,6 +6,10 @@
 2. ``validation_20261216.py --extract-recovery`` plans, preflights and prepares
    from those stage roots, runs (interrupted once, refused without --resume,
    resumed), and ``combine-final`` joins production, recovery and extraction.
+3. The seed-3 searches (Jobs 30, 31) failed in ``vr6`` during the 2026-12-26
+   license outage. ``--seed3-recovery`` reruns them fresh in ``vr7``; the seed-2
+   searches of ``vr6`` are verified and kept, and ``combine-final`` takes 30/31
+   from ``vr7`` only.
 
 Real code: both CLIs' ``main``, every stage's preflight/prepare/run, ``run_queue``,
 ``Worker.extract``/``historical``/``solve_factorial``/``extraction_only``/
@@ -28,10 +32,11 @@ import sys
 
 import pytest
 
-from ro import extraction_recovery as er, validation_recovery as recovery
+from ro import extraction_recovery as er, mfbo_3d as bo, validation_recovery as recovery
 from ro.solver_common import sha256_file
 from ro.validation_campaign import (
-    CAMPAIGN, EXTRACT_RECOVERY_CAMPAIGN, RECOVERY_CAMPAIGN, UDF, Blocked, atomic_json, membrane_leaf, read_object,
+    CAMPAIGN, EXTRACT_RECOVERY_CAMPAIGN, Q6_RECOVERY_CAMPAIGN, RECOVERY_CAMPAIGN, SEED3_RECOVERY_CAMPAIGN, UDF,
+    Blocked, atomic_json, membrane_leaf, read_object,
 )
 from helpers import check_path_room, require_path_room
 from test_validation_recovery_e2e import (  # noqa: F401  (fixture)
@@ -81,6 +86,60 @@ class Extractor:
         atomic_json(leaf / "manifest.json", dict(read_object(leaf / "manifest.json"), extraction_wall_time_s=33.0))
         log.write_text("extract ok\n", encoding="utf-8")
         return subprocess.CompletedProcess([], 0)
+
+
+LICENSE_OUTAGE = b"Connected License Server List: <Shared_Web_License_Server>\nUnexpected license problem; exiting.\n"
+
+
+def simulate_seed3_outage(source):
+    """vr6 as the 2026-12-26 outage left it: 30/31 failed, every evaluation with a license error."""
+    vr6 = source / Q6_RECOVERY_CAMPAIGN
+    state = read_object(vr6 / "validation.state.json")
+    for jid in ("30", "31"):
+        state["jobs"][jid].update(status="failed", failure_class="no_cfd_observation", result=None,
+                                  reason="SearchIncomplete: no_cfd_observation")
+        for attempt in (vr6 / "bo" / jid / "e").glob("*/a*"):
+            for path in attempt.rglob("*_final.*.h5"):
+                path.unlink()
+            touch(attempt / "driver_logs/mesh__outage.log", LICENSE_OUTAGE)
+    atomic_json(vr6 / "validation.state.json", state)
+
+
+class _Time:
+    """``time`` for the native BO with an instant backoff wait."""
+
+    def __init__(self, waits):
+        import time
+        self._time, self.waits = time, waits
+
+    def sleep(self, seconds):
+        self.waits.append(seconds)
+
+    def __getattr__(self, name):
+        return getattr(self._time, name)
+
+
+def seed3_args(source):
+    return ["--seed3-recovery", "--root", str(source / SEED3_RECOVERY_CAMPAIGN), "--sources", str(source),
+            "--reserve-gib", "0", "--preferred-free-gib", "1"]
+
+
+def run_seed3(cli, source, capsys, *, expected_incident):
+    """Preflight, prepare and run the fresh seed-3 searches; returns the sealed inputs."""
+    vr7, args = source / SEED3_RECOVERY_CAMPAIGN, seed3_args(source)
+    capsys.readouterr()
+    assert cli.main(["plan", "--seed3-recovery"]) == 0
+    assert [line.split()[0] for line in capsys.readouterr().out.splitlines()[1:]] == ["30", "31"]
+    assert cli.main(["preflight", *args]) == 0 and not vr7.exists()
+    assert cli.main(["prepare", *args]) == 0
+    inputs = read_object(vr7 / "validation.queue.json")["recovery_inputs"]
+    assert {j: (d["evaluation_directories"], d["license_affected"], d["final_pairs"], d["status"])
+            for j, d in inputs["seed3_incident"].items()} == expected_incident
+    assert all(d["excluded_from_scientific_comparison"] for d in inputs["seed3_incident"].values())
+    assert set(inputs["seed2"]["jobs"]) == {"28", "29"} and inputs["path_budget"]["passed"]
+    assert inputs["target_lmh"] == "24.3895015837008"
+    assert inputs["initial_designs"]["30"]["seed"] == inputs["initial_designs"]["31"]["seed"] == 3
+    return inputs
 
 
 def install(scripts, monkeypatch, tmp_path, extractor):
@@ -184,6 +243,7 @@ def test_extraction_only_recovery_end_to_end(tmp_path_factory, scripts, monkeypa
         assert {j: (jobs[j]["status"], jobs[j]["reason"]) for j in ids} == {
             j: ("failed", "RuntimeError: extract exited 1") for j in ids}
     assert all(e["status"] == "completed" for e in read_object(roots["Q6"] / "validation.state.json")["jobs"].values())
+    simulate_seed3_outage(source)
     for leaf in extractor.calls:
         log = er.extract_logs(leaf, *leaf.parts[-3:])[-1].read_text(encoding="utf-8")
         assert (er.GUARD_MESSAGE in log) == (leaf.parts[-8] != "8")
@@ -265,14 +325,25 @@ def test_extraction_only_recovery_end_to_end(tmp_path_factory, scripts, monkeypa
     assert read_object(vrx / state["17B"]["result"])["initialization"]["source_id"] == JOBS["17B"]["init_source"]
     assert read_object(vrx / state["2"]["result"])["cad_provenance"]["decision"] == "reuse"
 
-    # 3. One combination over 87 records, each job once.
+    # 3. Without the seed-3 searches there is no final combination.
+    with pytest.raises(Blocked, match="seed-3 recovery has no sealed queue"):
+        cli.main(["combine-final", *args])
+    seed3 = run_seed3(cli, source, capsys, expected_incident={j: (len(list((roots["Q6"] / "bo" / j / "e").glob(
+        "*/a*"))),) * 2 + (0, "failed") for j in ("30", "31")})
+    assert cli.main(["run", *seed3_args(source), "--confirm-production"]) == 0
+
+    # 4. One combination over 87 records, each job once.
     capsys.readouterr()
     assert cli.main(["combine-final", *args]) == 0
     final = read_object(vrx / "final_provenance.json")
     jobs = final["jobs"]
     assert list(jobs) == [j["id"] for j in read_object(production / "validation.queue.json")["jobs"]]
     assert len(jobs) == len(JOBS) == 87
-    assert final["counts"]["by_origin"] == {"production": 71, "extraction_recovery": 12, "recovery:Q6": 4}
+    assert final["counts"]["by_origin"] == {"production": 71, "extraction_recovery": 12, "recovery:Q6": 2,
+                                            "recovery:Q6-seed3": 2}
+    assert jobs["30"]["superseded_attempt"]["campaign"] == Q6_RECOVERY_CAMPAIGN
+    assert jobs["31"]["excluded_from_scientific_comparison"] == ["vr6/bo/31"]
+    assert jobs["28"]["seed2_evidence"] == seed3["seed2"]["jobs"]["28"]
     assert final["counts"]["completed"] == 71 + 4 + 9 and final["counts"]["solver_completed"] == 71 + 4 + 10
     two, six, eight, r01 = jobs["2"], jobs["6"], jobs["8"], jobs["R01"]
     assert (two["solver_campaign"], two["extraction_campaign"]) == ("vrec_20261216_q1", EXTRACT_RECOVERY_CAMPAIGN)
@@ -354,7 +425,10 @@ def test_all_twelve_finals_written_by_f0f17cf_are_extracted_once(tmp_path_factor
     for jid in er.IDS:
         assert ran["states"][jid] == dict(status="failed", reason="RuntimeError: extract exited 1",
                                           failure_class="controller_error")
-    assert all(ran["states"][jid]["status"] == "completed" for jid in ("28", "29", "30", "31"))
+    # Seed 2 completed; seed 3 ran only during the license outage and failed, as on Windows.
+    assert all(ran["states"][jid]["status"] == "completed" for jid in ("28", "29"))
+    assert {jid: ran["states"][jid]["failure_class"] for jid in ("30", "31")} == {
+        "30": "no_cfd_observation", "31": "no_cfd_observation"}
 
     extractor = Extractor("current")
     host = install(scripts, monkeypatch, tmp_path, extractor)
@@ -398,10 +472,58 @@ def test_all_twelve_finals_written_by_f0f17cf_are_extracted_once(tmp_path_factor
     q5 = read_object(vrx / state["25"]["result"])
     assert (q5["solver_s"], q5["extraction_s"], q5["diagnostic_extraction_s"]) == (60.0, 12.0, 33.0)
 
+    # Seed 3 in vr7: the outage is still there at first, so the search stops after the
+    # bounded retries of its first candidate and Job 31 is not started; nothing is recorded.
+    vr6 = source / Q6_RECOVERY_CAMPAIGN
+    incident = {j: (n, n, 0, "failed") for j, n in (("30", 28), ("31", 32))}
+    run_seed3(cli, source, capsys, expected_incident=incident)
+    waits, launches = [], []
+    monkeypatch.setattr(bo, "time", _Time(waits))
+    healthy = host.children
+
+    def outage(argv, **kwargs):
+        launches.append(argv[argv.index("--data-root") + 1])
+        kwargs["stdout"].write(LICENSE_OUTAGE)
+        return 1, False
+
+    monkeypatch.setattr(scripts.job_queue, "_run_with_timeout", outage)
+    vr7 = source / SEED3_RECOVERY_CAMPAIGN
+    assert cli.main(["run", *seed3_args(source), "--confirm-production"]) == 2
+    jobs7 = read_object(vr7 / "validation.state.json")["jobs"]
+    assert (jobs7["30"]["status"], jobs7["30"]["failure_class"], jobs7["31"]["status"]) == (
+        "blocked", "infrastructure", "pending")
+    assert len(launches) == 3 and len({Path(p).parent for p in launches}) == 1 and waits == [300.0, 600.0]
+    work = vr7 / "bo/30"
+    assert not read_object(work / "validation_history.json").get("history")
+    assert not list(work.glob("e/*/result.json"))
+    pending = read_object(work / "pending_candidate.json")
+    assert pending["history_steps"] == 0 and len(read_object(work / "infrastructure_incidents.json")["incidents"]) == 3
+    # The license service is back: the same candidate is evaluated first, then both searches finish.
+    monkeypatch.setattr(scripts.job_queue, "_run_with_timeout", healthy)
+    assert cli.main(["run", *seed3_args(source), "--confirm-production", "--resume"]) == 0
+    jobs7 = read_object(vr7 / "validation.state.json")["jobs"]
+    assert {j: e["status"] for j, e in jobs7.items()} == {"30": "completed", "31": "completed"}
+    history = read_object(work / "validation_history.json")["history"]
+    assert [history[0]["d_p_mm"], history[0]["d_h_mm"], history[0]["fidelity"]] == [
+        pending["design"]["d_p_mm"], pending["design"]["d_h_mm"], pending["fidelity"]]
+    assert not (work / "pending_candidate.json").exists()
+    receipt = read_object(vr7 / jobs7["30"]["result"])
+    assert receipt["bo"]["infrastructure"]["incidents"] == 3 and receipt["bo"]["infrastructure"]["charged_to_budget_s"] == 0
+    assert all(r["status"] == "valid" for r in history)
+
     assert cli.main(["combine-final", *args]) == 0
     final = read_object(vrx / "final_provenance.json")
-    assert final["counts"]["by_origin"] == {"production": 71, "extraction_recovery": 12, "recovery:Q6": 4}
+    assert final["counts"]["by_origin"] == {"production": 71, "extraction_recovery": 12, "recovery:Q6": 2,
+                                            "recovery:Q6-seed3": 2}
     assert final["counts"]["completed"] == final["counts"]["solver_completed"] == 87
+    assert len({p["receipt"] for p in final["jobs"].values()}) == 87
+    for jid in ("30", "31"):
+        assert final["jobs"][jid]["origin"] == "recovery:Q6-seed3"
+        assert final["jobs"][jid]["superseded_attempt"]["license_affected"] == incident[jid][0]
+        assert Path(final["jobs"][jid]["receipt"]).is_relative_to(vr7)
+    for jid in ("28", "29"):
+        assert Path(final["jobs"][jid]["receipt"]).is_relative_to(vr6)
+        assert final["jobs"][jid]["seed2_evidence"]["license_scan"]["license_affected"] == 0
     for jid in er.IDS:
         p = final["jobs"][jid]
         assert (p["solver_status"], p["extraction_status"], p["extraction_campaign"]) == (

@@ -290,13 +290,16 @@ def kill_process_tree(proc, *, lister=None, verify_kill_s=None) -> str:
     )
 
 
-def _run_with_timeout(argv, *, timeout_s, **kwargs):
+def _run_with_timeout(argv, *, timeout_s, on_start=None, **kwargs):
     """``subprocess.run`` that kills the whole tree on timeout.
 
     Returns ``(returncode, timed_out)``. ``returncode`` is None on timeout.
+    ``on_start`` is called with the child right after it started.
     """
     proc = subprocess.Popen(argv, **kwargs)
     try:
+        if on_start is not None:
+            on_start(proc)
         return proc.wait(timeout=timeout_s), False
     except subprocess.TimeoutExpired:
         message = kill_process_tree(proc)

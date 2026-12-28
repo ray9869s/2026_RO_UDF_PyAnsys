@@ -19,6 +19,11 @@ boundary the worker calls:
 - the report worker child (``_common.launch_extract``): f0f17cf's guard, which
   refuses every leaf outside ``validation_20261216`` before Fluent, writing the
   extract attempt log where ``run_extract_attempts`` writes it.
+
+The 2026-12-26 license outage is reproduced for the seed-3 searches (Jobs 30
+and 31): every Fluent stage child of those searches writes the transcript lines
+the Windows run recorded and exits 1. f0f17cf records each one as a failed
+design observation and keeps proposing candidates, as it did on Windows.
 """
 
 from __future__ import annotations
@@ -52,6 +57,9 @@ from test_validation_recovery_e2e import Host, build_source, touch, write_report
 
 HEAD = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=CHECKOUT, text=True).strip()
 GUARD = "Validation membrane export requires an isolated validation leaf."
+LICENSE_OUTAGE = ("Connected License Server List: <Shared_Web_License_Server>\n"
+                  "Unexpected license problem; exiting.\n")
+OUTAGE_JOBS = ("30", "31")
 MASTER = CHECKOUT / "udfs" / UDF
 
 
@@ -165,6 +173,16 @@ def main():
         return host_launch(self, script, args, **kwargs)
 
     mp.setattr(w, "launch", launch)
+    healthy = host.children
+
+    def outage(argv, **kwargs):
+        data_root = Path(argv[argv.index("--data-root") + 1]).as_posix()
+        if any(f"/bo/{jid}/" in data_root for jid in OUTAGE_JOBS):
+            kwargs["stdout"].write(LICENSE_OUTAGE.encode())
+            return 1, False
+        return healthy(argv, **kwargs)
+
+    mp.setattr(job_queue, "_run_with_timeout", outage)
     mp.setattr(worker._common, "launch_extract", extract_stand_in)
     mp.setattr(mesh_study_case, "launch_meshing", mesh_stand_in)
     mp.setattr(mesh_study_case, "require_reusable_mesh", lambda *a, **k: None)
