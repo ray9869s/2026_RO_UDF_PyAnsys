@@ -112,3 +112,55 @@ gate is `quality_hold`: kept apart in the summary, not retried.
 only the extraction runs, after the pair and its manifest are verified) or a
 solver checkpoint of the same mesh and velocity; otherwise the key starts in
 a new attempt and the old one stays as evidence.
+
+## Stage 0 findings (2026-12-31) and how bx1 treats them
+
+- **Case UDF per velocity.** The solver patches two macros of the master
+  (`ro.udf_patch.patch_case_udf`): `SALT_YI_INDEX` (0, NaCl) and `U_TARGET`
+  (`format(velocity, ".10g")`), writing LF line ends. The master already holds
+  `U_TARGET 0.2`, so every 0.20 m/s case UDF is byte-identical to the master
+  (`a744d829…`) and each other velocity has exactly one digest (0.05 `69668a50…`,
+  0.10 `e140193e…`, 0.15 `4b8798b7…`, 0.25 `7e60347d…`). Preflight hashes the
+  case UDF of every complete existing leaf, requires one digest per velocity
+  equal to the independent patch, and seals the table; each new key's case UDF
+  must equal both the independent patch and the existing digest at its velocity.
+- **Initialisation.** A fresh solve prints `Hybrid initialization completed.`
+  (solver_code_260616, since 2026-08-22); `init_from`, checkpoint resume and
+  continue print their own lines instead. A continue restarts the attempt-log
+  numbering, so the newest `*_solver_attempt1.log` of a continued leaf lacks
+  the fresh line: a missing line on an existing leaf says nothing about how it
+  started. Existing leaves (including the two `u0p2` leaves initialised from
+  `u0p1`) are references for settings and layout and their initialisation is
+  recorded as provenance only. The new solve must show the fresh line, no
+  `init_from` (manifest or log), no continuation, and a checkpoint resume only
+  when the runner started one. Nothing is ever copied in as an initial field.
+- **Evaluation window.** The table rows were decided on the production meshes
+  (`max085`, `max060` for D0817_a60). Off `C:/ro_data` the row is inherited by
+  geometry (`window_source = geo_row_production_mesh`), so a table mesh id
+  different from the run mesh is expected. Preflight compares every existing
+  leaf's recorded window (lead cells, excluded and window lengths, table date
+  and mesh, source) with the geometry's row; the new run is compared with the
+  existing leaves field by field and its crop is rebuilt from the recorded
+  spacer cells (never a one-cell inlet buffer).
+- **Fields older revisions did not write.** A field missing on a leaf is
+  listed, never filled with a current default. `mesh_spec_sha256` and
+  `mesh_spec_effective_sha256` are reconstructed from the run's `mesh_sha256`
+  (the sealed mesh whose manifest records them) and the reconstruction is
+  recorded. Any other planned value must be recorded and equal on at least one
+  existing leaf of the geometry; otherwise preflight blocks with that reason.
+- **Acceptance.** The raw manifest gate and today's reconstruction
+  (`convergence_class`) are reported side by side and never overwrite each
+  other; `max_iter_reached` is a stop reason. New keys use the gate their own
+  extraction writes.
+- **Consecutive failures.** Three consecutive execution failures (same or
+  different causes, compared by a signature without geometry, run, time, PID,
+  hex or paths) block the queue; the streak is kept in the state file across
+  restarts and `--resume`, and only a finished, verified solve (pass or
+  quality hold) resets it. License failures and processes of unproven
+  ownership still block at the first occurrence.
+- **Template and meshes.** The template case (`0800c697…`, not in git) is
+  copied into the new checkout from `C:/PyFluent/templates` by Stage 1 after a
+  SHA-256 check, sealed by `prepare` and checked again before every launch.
+  The staged mesh in `bx1/models` is a copy of the campaign_v3 file (never a
+  link), made read-only, and hard-linked into each attempt; the hash and the
+  read-only state are verified after every key.

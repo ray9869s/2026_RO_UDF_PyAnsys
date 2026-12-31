@@ -32,9 +32,32 @@ from ro.validation_membrane import export_window
 
 HEAD = read_git_head(REPO_ROOT)
 MASTER = (REPO_ROOT / "udfs" / UDF).read_bytes()
-BOUNDARIES = [round(i * 0.003, 6) for i in range(11)]      # 10 cells, 2 inlet buffer cells
-SPACER_CELLS = list(range(3, 10))                           # 7 active cells after a 2-cell inlet buffer
-LEAD = 4
+WINDOW_TABLE = json.loads((REPO_ROOT / "configs/evaluation_window_table.json").read_text(encoding="utf-8"))
+# Case-local UDF digests per target velocity: the solver's patch of the master, as audited on the
+# server for all 95 existing leaves (2026-12-31 Stage 0: 69668a501, e140193e2, 4b8798b7f, a744d829a, 7e60347d3).
+AUDITED_CASE_UDF = {
+    0.05: "69668a5010287a8c16b0fbccad49974b0de29b19fb6ae129d21e7b63ba5e2c8d",
+    0.10: "e140193e25586f7eb596c89aaf8fec8f8a72f76b0d177126ab4d78697a3a3077",
+    0.15: "4b8798b7f4bce740a4615b54c5c05222c58325d6f86a8c5a11ac3983720d707d",
+    0.20: "a744d829a08b5ea4778979d72a8d50df7f3cd65bf779ced231a9042779b6dffe",
+    0.25: "7e60347d3a05d85f80e176b38f71fd7d13f94032161cc089ab81caae07f47f48",
+}
+# Existing leaves whose newest attempt log lacks the fresh-initialization line, and the two
+# u0p2 leaves initialised from u0p1 (Stage 0).
+NO_FRESH_MARKER = {"D0817_a60", "D1225_a30", "D2450_a30", "S_a193_l6930"}
+INIT_FROM = {("D1225_a30", "u0p2_p6M"), ("D2450_a30", "u0p2_p6M")}
+
+
+def layout(geo):
+    """Cell boundaries from the geometry's real window-table row; the inlet buffer is 1.7 cells long."""
+    row = WINDOW_TABLE[geo]
+    lead = row["n_lead_excluded"]
+    dx = row["excluded_length_m"] / lead
+    active = lead + round(row["window_length_m"] / dx)
+    buffer_in = 1.7 * dx
+    boundaries = [0.0] + [buffer_in + i * dx for i in range(active + 1)] + [buffer_in + active * dx + 2 * dx]
+    spacer = list(range(2, 2 + active))
+    return dict(row=row, lead=lead, boundaries=boundaries, spacer=spacer, cells=spacer[lead:])
 MATERIALS = "Mixture density state:\n{'option': 'user-defined'}\nMixture viscosity state:\n{'value': 0.001}\n" \
             "Mixture mass diffusivity state:\n{'option': 'user-defined'}\n"
 LICENSE = ("Connected License Server List: <Shared_Web_License_Server>\n"
@@ -85,16 +108,16 @@ def geo_plan(geo):
 
 def run_manifest(geo, run, velocity, *, gate="PASS", **changes):
     g = geo_plan(geo)
-    excluded = BOUNDARIES[SPACER_CELLS[LEAD] - 1] - BOUNDARIES[SPACER_CELLS[0] - 1]
-    window = BOUNDARIES[SPACER_CELLS[-1]] - BOUNDARIES[SPACER_CELLS[LEAD] - 1]
+    row = layout(geo)["row"]
     manifest = dict(
         schema_version=1, family=g["family"], geo_id=geo, mesh_id=g["mesh"], run_id=run, u_target_ms=float(velocity),
         u_mean_ms=None, **g["fields"],
         solver_settings=dict(g["settings"], viscous_state={"model": "laminar"}, discretization_schemes={"p": "second"},
                              turbulent_schmidt_number=None),
         ramp_full_iteration=150, qoi_stop_reports=["lmh", "dp"], cp_monitor_name="cp_window", cp_monitor_scope="window",
-        n_lead_excluded=LEAD, excluded_length_m=excluded, window_length_m=window, window_table_version="2026-10-11",
-        window_source="geo_id", window_table_mesh_id=g["mesh"], convergence_quality=gate, stop_reason="max_iter_reached",
+        n_lead_excluded=row["n_lead_excluded"], excluded_length_m=row["excluded_length_m"],
+        window_length_m=row["window_length_m"], window_table_version=row["date"],
+        window_source="geo_row_production_mesh", window_table_mesh_id=row["mesh_id"], convergence_quality=gate, stop_reason="max_iter_reached",
         iterations_run=2000, git_head=HEAD, continuity_final=1e-5, mass_balance_relative_error=1e-4,
         lmh_relative_difference=1e-4, monitor_trend_last500_lmh=1e-5, monitor_trend_last500_dp=2e-5,
         solver_wall_time_s=3600.0, extraction_wall_time_s=600.0, convergence_quality_failures=[] if gate == "PASS"
@@ -113,20 +136,21 @@ def write_reports(leaf, geo, velocity, manifest, *, membrane=False, cells=None):
         "cp_meanfirst_live_window_avg_midplane,cpc_window_avg_flux,c_b_cup_window_mol_m3,c_b_window_mol_m3\n"
         f"{dp},{20 + 10 * float(velocity)},{25 + 10 * float(velocity)},1.2,1.25,1.3,600.0,610.0\n", encoding="utf-8")
     atomic_json(reports / "extract_source.json", {k: manifest[k] for k in ("final_case_sha256", "final_data_sha256")})
+    lay = layout(geo)
+    b, spacer = lay["boundaries"], lay["spacer"]
     atomic_json(reports / "raw_report_values.json", {"derived_values": dict(
-        unit_cell_boundary_x_m=BOUNDARIES, spacer_cell_numbers=SPACER_CELLS, n_lead_excluded=LEAD, n_trail_excluded=0,
-        spacer_x_in_m=BOUNDARIES[SPACER_CELLS[0] - 1], spacer_x_out_m=BOUNDARIES[SPACER_CELLS[-1]],
-        m_in_with_sources=1e-3 * float(velocity))})
+        unit_cell_boundary_x_m=b, spacer_cell_numbers=spacer, n_lead_excluded=lay["lead"], n_trail_excluded=0,
+        spacer_x_in_m=b[spacer[0] - 1], spacer_x_out_m=b[spacer[-1]], m_in_with_sources=1e-3 * float(velocity))})
     if membrane:
-        window = cells or SPACER_CELLS[LEAD:]
-        lo, hi = BOUNDARIES[window[0] - 1], BOUNDARIES[window[-1]]
+        window = cells(lay) if callable(cells) else lay["cells"]
+        lo, hi = b[window[0] - 1], b[window[-1]]
         faces = [dict(x=x, y=0.0, z=z, area=1e-8, cm=600.0 + i, jw=1e-5, y1=2e-6, yi=0.0, js=1e-7, wall_shear_pa=0.5)
                  for i, (x, z) in enumerate((x, z) for x in np.linspace(lo + 1e-4, hi - 1e-4, 9) for z in (-1, 1))]
-        export_window(reports, faces, boundaries=BOUNDARIES, cells=window, midplane=610.0, cup=600.0,
+        export_window(reports, faces, boundaries=b, cells=window, midplane=610.0, cup=600.0,
                       bulk_metadata={"boundary_cup_mol_m3": []})
 
 
-def write_leaf(leaf, geo, velocity, *, gate="PASS", membrane=False, cells=None, **changes):
+def write_leaf(leaf, geo, velocity, *, gate="PASS", membrane=False, cells=None, fresh=True, **changes):
     run = bx.run_id(velocity)
     leaf.mkdir(parents=True, exist_ok=True)
     pair = []
@@ -138,8 +162,9 @@ def write_leaf(leaf, geo, velocity, *, gate="PASS", membrane=False, cells=None, 
                             **changes)
     atomic_json(leaf / "manifest.json", manifest)
     (leaf / UDF).write_bytes(patch_case_udf(MASTER, 0, float(velocity)))
-    log = leaf / f"{geo}__solver_attempt1.log"
-    log.write_text("solver output\nHybrid initialization completed.\n" + MATERIALS, encoding="utf-8")
+    log = leaf / f"{geo}__{leaf.parts[-2]}__{run}__solver_attempt1.log"
+    start = "Hybrid initialization completed.\n" if fresh else "restart_continuation: skipping hybrid initialization\n"
+    log.write_text("solver output\n" + start + MATERIALS, encoding="utf-8")
     atomic_json(leaf / "solver_retry_record.json", {"attempt_logs": [str(log)]})
     (leaf / "fluent-1.trn").write_text("iterate\n", encoding="utf-8")
     write_reports(leaf, geo, velocity, manifest, membrane=membrane, cells=cells)
@@ -153,6 +178,10 @@ def build_source(tmp_path, monkeypatch, *, skip=(), extra=()):
     source = tmp_path.resolve() / "s"
     monkeypatch.setattr(campaign_v3, "GEOMETRY_ROOT", (source / "geometries_pmdb").as_posix())
     monkeypatch.setattr(bx, "MAX_PATH", 1000)   # pytest temp paths are longer than C:/ro_data_mfbo/bx1
+    template = tmp_path.resolve() / "template_RO_setup.cas.h5"
+    template.write_bytes(b"template case")
+    monkeypatch.setattr(bx, "template_path", lambda: template)
+    monkeypatch.setattr(bx, "TEMPLATE_SHA", sha256_file(template))
     candidates = {(j["geo"], j["run"]) for j in bx.candidate_jobs(include_sin=True)}
     for geo in CAMPAIGN_GEO_ID_ORDER:
         g = geo_plan(geo)
@@ -174,7 +203,9 @@ def build_source(tmp_path, monkeypatch, *, skip=(), extra=()):
             run = bx.run_id(velocity)
             if ((geo, run) in candidates and (geo, run) not in extra) or (geo, run) in skip:
                 continue
-            write_leaf(source / "campaign_v3/runs" / family / geo / mesh / run, geo, velocity)
+            init = {"leaf": f"campaign_v3/runs/{family}/{geo}/{mesh}/u0p1_p6M"} if (geo, run) in INIT_FROM else None
+            write_leaf(source / "campaign_v3/runs" / family / geo / mesh / run, geo, velocity,
+                       fresh=geo not in NO_FRESH_MARKER, **({"init_from": init} if init else {}))
     return source
 
 
@@ -453,9 +484,13 @@ class FakeStudy:
         if action == "no_output":
             stdout.write(b"Traceback: ValueError: Refusing to reuse mesh leaf\n")
             return 1, False
-        if action == "cfd_fail":
+        if action in ("cfd_fail", "cfd_fail_other"):
             leaf.mkdir(parents=True, exist_ok=True)
-            (leaf / "fluent-1.trn").write_text("Divergence detected in AMG solver\n", encoding="utf-8")
+            (leaf / "fluent-1.trn").write_text("iterate\n", encoding="utf-8")
+            message = (f"2026-12-31T0{len(self.calls) % 10}:00:00Z pid={4000 + len(self.calls)} Error: Divergence "
+                       f"detected in AMG solver for {geo} {run} at {leaf}\n" if action == "cfd_fail"
+                       else f"Error: floating point exception in {geo} after {len(self.calls)} iterations\n")
+            stdout.write(message.encode())
             return 1, False
         if action == "interrupt_after_final":
             write_leaf(leaf, geo, velocity)
@@ -467,11 +502,17 @@ class FakeStudy:
             manifest = read_object(leaf / "manifest.json")
             write_reports(leaf, geo, velocity, manifest, membrane=True)
             return 0, False
+        if action == "init_from_log":
+            write_leaf(leaf, geo, velocity, membrane=True)
+            log = next(leaf.glob("*solver_attempt1.log"))
+            log.write_text(log.read_text() + "init_from: reading the source final data instead of hybrid\n")
+            return 0, False
         changes = {"gate": "FAIL"} if action == "gate_fail" else {}
         if action == "bad_setting":
             changes["residual_target_override"] = True
         manifest = write_leaf(leaf, geo, velocity, membrane=True, gate=changes.pop("gate", "PASS"),
-                              cells=SPACER_CELLS[LEAD - 1:] if action == "one_buffer" else None)
+                              cells=(lambda lay: lay["spacer"][lay["lead"] - 1:]) if action == "one_buffer" else None,
+                              fresh=action != "no_fresh_marker")
         if changes.get("residual_target_override"):
             manifest["solver_settings"]["residual_target"] = 1e-6
             atomic_json(leaf / "manifest.json", manifest)
@@ -532,8 +573,10 @@ def test_trial_alone_then_review_then_the_remaining_35(bench, bmod, capsys):
     assert receipt["checks_passed"] and {c["name"] for c in receipt["checks"]} >= {
         "case_udf", "settings_vs_existing", "material_readbacks", "window_layout", "inlet_flow_scaling", "mesh_sha256",
         "initialization"}
-    layout = next(c for c in receipt["checks"] if c["name"] == "window_layout")["detail"]
-    assert layout["evaluation_cells"] == [7, 8, 9] and layout["crop_x_min_m"] == BOUNDARIES[6]
+    layout_ = next(c for c in receipt["checks"] if c["name"] == "window_layout")["detail"]
+    lay = layout("P_p80_h00")
+    assert layout_["evaluation_cells"] == lay["cells"] and layout_["crop_x_min_m"] == lay["boundaries"][lay["cells"][0] - 1]
+    assert layout_["n_lead_excluded"] == 3
     assert receipt["metrics"]["areas"]["window_m2"] > 0 and receipt["metrics"]["bulk"]["cup_massavg"] == 600.0
     assert bench.main("review-trial") == 0
     assert "TRIAL_REVIEW" in capsys.readouterr().out and not (bench.root / "trial_review.json").exists()
@@ -614,6 +657,8 @@ def test_unproven_process_blocks_and_nothing_is_killed(bench, bmod, monkeypatch)
     ("cfd_fail", "failed", "cfd_stage", True),
     ("bad_setting", "blocked", "verification", False),
     ("one_buffer", "blocked", "verification", False),
+    ("no_fresh_marker", "blocked", "verification", False),
+    ("init_from_log", "blocked", "verification", False),
 ])
 def test_stage_failures_are_classified(bench, action, status, cls, continues):
     approve_trial(bench)
@@ -693,3 +738,148 @@ def test_plan_runs_on_wsl_without_touching_disk(bmod, capsys, tmp_path, monkeypa
     if os.name != "nt":
         with pytest.raises(ValueError, match="Only the plan command runs on WSL"):
             bmod.main(["preflight"])
+
+
+# -- Stage 0 findings ---------------------------------------------------------------------------
+def test_patch_case_udf_reproduces_every_audited_velocity_digest():
+    """The master holds U_TARGET 0.2 and SALT_YI_INDEX 0 with LF ends: 0.20 m/s is the master itself."""
+    for velocity, digest in AUDITED_CASE_UDF.items():
+        assert hashlib.sha256(patch_case_udf(MASTER, 0, velocity)).hexdigest() == digest
+        assert bx.planned_udf(str(velocity)) == digest
+    assert AUDITED_CASE_UDF[0.20] == hashlib.sha256(MASTER).hexdigest() == bx.UDF_SHA
+
+
+def test_existing_case_udfs_are_one_digest_per_velocity(tmp_path, monkeypatch):
+    source = build_source(tmp_path, monkeypatch)
+    found = preflight(source)["case_udf_by_velocity"]
+    assert found["problems"] == []
+    assert {float(v): set(d["digests"]) for v, d in found["by_velocity"].items()} == {
+        v: {d} for v, d in AUDITED_CASE_UDF.items()}
+    leaf = source / "campaign_v3/runs/pillar/P_p80_h15" / STANDARD / "u0p1_p6M"
+    (leaf / UDF).write_bytes(patch_case_udf(MASTER, 0, 0.2))
+    assert any("case-local UDFs at 0.1 m/s" in p for p in preflight(source)["problems"])
+
+
+def test_existing_initialization_is_provenance_and_never_blocks(tmp_path, monkeypatch):
+    """Leaves without the fresh-initialization line or initialised from u0p1 still serve as references."""
+    source = build_source(tmp_path, monkeypatch)
+    found = preflight(source)
+    assert found["problems"] == []
+    assert len(found["inventory"]["initialized_from"]) == 2
+    refs = {r["source_id"].split("/")[-1]: r for r in found["settings"]["b31"]["references"]}
+    assert refs["u0p2_p6M"]["initialization"].startswith("init_from ") and not refs["u0p2_p6M"]["mismatches"]
+
+
+def test_window_inherits_the_production_mesh_row(tmp_path):
+    """P_p80_h00 as recorded on the server: the row of max085 applied to the benchmark mesh."""
+    manifest = dict(mesh_id=STANDARD, window_table_mesh_id="max085_min006_cpg5_bl4_peel2",
+                    window_source="geo_row_production_mesh", window_table_version="2026-10-11", n_lead_excluded=3,
+                    excluded_length_m=0.010395, window_length_m=0.01386)
+    assert bx.window_provenance("P_p80_h00", manifest) == []
+    assert bx.window_provenance("D0817_a60", {**manifest, **{k: WINDOW_TABLE["D0817_a60"][v] for k, v in (
+        ("n_lead_excluded", "n_lead_excluded"), ("excluded_length_m", "excluded_length_m"),
+        ("window_length_m", "window_length_m"), ("window_table_mesh_id", "mesh_id"))}}) == []
+    assert any("n_lead_excluded" in p for p in bx.window_provenance("P_p80_h00", {**manifest, "n_lead_excluded": 4}))
+    assert any("window_source" in p for p in bx.window_provenance("P_p80_h00", {**manifest, "window_source": "geo_id"}))
+    assert any("not recorded" in p for p in bx.window_provenance("P_p80_h00", {**manifest, "window_length_m": None}))
+
+
+def test_a_diamond_buffer_is_not_one_cell_long(bench, bmod):
+    """D1225_a30: 15 lead cells, a 1.7-cell inlet buffer; the crop comes from the recorded spacer cells."""
+    lay = layout("D1225_a30")
+    assert lay["lead"] == 15 and lay["boundaries"][1] != lay["boundaries"][2] - lay["boundaries"][1]
+    approve_trial(bench)
+    assert bench.main("run", "--confirm-production", "--only", "b31") == 0
+    receipt = read_object(bench.root / state(bench)["b31"]["result"])
+    detail = next(c for c in receipt["checks"] if c["name"] == "window_layout")["detail"]
+    assert detail["evaluation_cells"] == lay["cells"] and detail["crop_x_min_m"] == lay["boundaries"][lay["cells"][0] - 1]
+    init = next(c for c in receipt["checks"] if c["name"] == "initialization")["detail"]
+    assert init["new"]["fresh"] and any(p["init_from"] for p in init["existing_provenance"])
+
+
+@pytest.mark.parametrize("scope,blocks", [("one", False), ("all", True)])
+def test_a_field_missing_on_existing_leaves_is_not_filled_in(tmp_path, monkeypatch, scope, blocks):
+    source = build_source(tmp_path, monkeypatch)
+    leaves = sorted((source / "campaign_v3/runs/pillar/P_p80_h00" / STANDARD).iterdir())
+    for leaf in [l for l in leaves if l.name == "u0p2_p6M"] if scope == "one" else leaves:
+        manifest = read_object(leaf / "manifest.json")
+        manifest.pop("qoi_stop_criterion")
+        manifest.pop("mesh_spec_effective_sha256")
+        atomic_json(leaf / "manifest.json", manifest)
+    found = preflight(source)
+    missing = [p for p in found["problems"] if "records qoi_stop_criterion" in p]
+    assert bool(missing) is blocks and not any("mesh_spec_effective_sha256" in p for p in found["problems"])
+    refs = found["settings"]["b01"]["references"]
+    assert all("qoi_stop_criterion" in r["unverifiable"] for r in refs[:1])
+    assert "mesh_spec_effective_sha256" in refs[0]["reconstructed"]
+
+
+def test_raw_gate_and_reconstruction_are_kept_apart(tmp_path, monkeypatch):
+    source = build_source(tmp_path, monkeypatch)
+    leaf = source / "campaign_v3/runs/pillar/P_p80_h15" / STANDARD / "u0p1_p6M"
+    atomic_json(leaf / "manifest.json", {**read_object(leaf / "manifest.json"), "convergence_quality": "FAIL"})
+    inv = preflight(source)["inventory"]
+    assert inv["quality"] == {"PASS": 94, "FAIL": 1}
+    assert sum(inv["reconstructed_quality"].values()) == 95
+    assert inv["stop_reasons"] == {"max_iter_reached": 95} and inv["leaf_status"] == {"complete": 95}
+
+
+def test_failure_signature_ignores_geometry_time_pid_and_paths(bmod):
+    a = bmod.failure_signature("fresh", "x\n2026-12-31T01:00:00Z pid=4001 Error: Divergence detected for P_p80_h00 "
+                                        "u0p05_p6M at C:/ro_data_mfbo/bx1/jobs/b02/a01/d\n")
+    b = bmod.failure_signature("fresh", "2026-12-31T09:12:00Z pid=777 Error: Divergence detected for D1225_a30 "
+                                        "u0p25_p6M at /tmp/x/bx1/jobs/b31/a03/d\nok\n")
+    assert a == b and "Divergence" in a
+    assert a != bmod.failure_signature("fresh", "Error: floating point exception")
+
+
+def test_three_consecutive_execution_failures_block_the_queue(bench):
+    approve_trial(bench)
+    for geo in ("P_p100_h30", "P_p100_h00", "P_p100_h15"):
+        bench.fake.behaviour[(geo, "u0p05_p6M")] = ["cfd_fail"]
+    assert bench.main("run", "--confirm-production") == 2
+    queue_state = read_object(bench.root / "validation.state.json")
+    jobs = queue_state["jobs"]
+    assert [jobs[j]["status"] for j in ("b02", "b03", "b04", "b05")] == ["failed", "failed", "failed", "pending"]
+    assert queue_state["queue_block"]["same_cause"] and queue_state["failure_streak"]["count"] == 3
+    with pytest.raises(Blocked, match="consecutive execution failures"):
+        bench.main("run", "--confirm-production")
+    bench.fake.behaviour[("P_p60_h30", "u0p05_p6M")] = ["cfd_fail_other"]
+    assert bench.main("run", "--confirm-production", "--resume") == 2   # the streak was kept: blocks at once
+    queue_state = read_object(bench.root / "validation.state.json")
+    assert queue_state["failure_streak"]["count"] == 4 and not queue_state["queue_block"]["same_cause"]
+    assert queue_state["jobs"]["b06"]["status"] == "pending"
+    assert bench.main("run", "--confirm-production", "--resume") == 2   # failed keys stay failed, the rest run
+    queue_state = read_object(bench.root / "validation.state.json")
+    assert queue_state["failure_streak"]["count"] == 0 and queue_state["failure_streak_history"][-1]["reset_by"] == "b06"
+
+
+def test_failures_separated_by_a_success_or_a_quality_hold_do_not_block(bench):
+    approve_trial(bench)
+    bench.fake.behaviour[("P_p100_h30", "u0p05_p6M")] = ["cfd_fail"]
+    bench.fake.behaviour[("P_p100_h00", "u0p05_p6M")] = ["cfd_fail_other"]
+    bench.fake.behaviour[("P_p100_h15", "u0p05_p6M")] = ["gate_fail"]
+    bench.fake.behaviour[("P_p60_h30", "u0p05_p6M")] = ["cfd_fail"]
+    assert bench.main("run", "--confirm-production") == 2
+    queue_state = read_object(bench.root / "validation.state.json")
+    assert "queue_block" not in queue_state and queue_state["jobs"]["b36"]["status"] == "completed"
+    assert queue_state["jobs"]["b04"]["quality"] == "hold" and queue_state["failure_streak"]["count"] == 0
+
+
+def test_template_change_after_prepare_is_detected(bench):
+    approve_trial(bench)
+    bx.template_path().write_bytes(b"another template")
+    with pytest.raises(Blocked, match="evidence changed after preparation"):
+        bench.main("run", "--confirm-production")
+
+
+def test_staged_mesh_is_an_independent_read_only_copy(bench):
+    approve_trial(bench)
+    name = f"P_p80_h00_{STANDARD}.msh.h5"
+    original = bench.source / "campaign_v3/meshes/pillar/P_p80_h00" / STANDARD / name
+    model = bench.root / "models/meshes/pillar/P_p80_h00" / STANDARD / name
+    attempt = bench.root / "jobs/b01/a01/d/meshes/pillar/P_p80_h00" / STANDARD / name
+    assert not os.path.samefile(original, model) and os.path.samefile(model, attempt)
+    assert not os.access(model, os.W_OK) and not os.access(attempt, os.W_OK) and os.access(original, os.W_OK)
+    receipt = read_object(bench.root / state(bench)["b01"]["result"])
+    assert next(c for c in receipt["checks"] if c["name"] == "staged_mesh_unchanged")["ok"]

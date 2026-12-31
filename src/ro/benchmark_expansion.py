@@ -54,6 +54,15 @@ GIB = 1024**3
 TEMP_ALLOWANCE_GIB = 2.0
 REPORT_ALLOWANCE_GIB = 1.0
 FLOW_SCALING_TOLERANCE = 0.02
+# templates/template_RO_setup.cas.h5 in every Windows checkout (Stage 0, 2026-12-31). It is not in git
+# and no original run recorded its hash: the trial checks its physics through Fluent's readbacks.
+TEMPLATE_SHA = "0800c6970ed0ad1aee0eb25a8ab1344d1c83e53a0dbea9ceee3fb680bde35b6d"
+# Consecutive execution failures (any cause) that stop the queue. License failures and
+# processes of unproven ownership stop it at the first occurrence.
+FAILURE_STREAK_LIMIT = 3
+# Run manifest fields an older revision did not always write. A missing value is never
+# replaced by today's default; these are reconstructed from the run's mesh identity.
+MESH_PROVENANCE_FIELDS = ("mesh_spec_sha256", "mesh_spec_effective_sha256")
 
 # order, group, family, geometry, velocity m/s, mesh, audit median solve+extract hours, final pair GiB
 CANDIDATES = (
@@ -347,8 +356,20 @@ def classify_leaf(leaf, *, verify_hashes=False):
                 gate=m.get("convergence_quality"), stop_reason=m.get("stop_reason"), git_head=m.get("git_head"),
                 mesh_sha256=m.get("mesh_sha256"), final_sha256=hashes if hashed else None, binding=binding,
                 iterations=m.get("iterations_run"), init_from=bool(m.get("init_from")),
+                init_from_source=(m.get("init_from") or {}).get("leaf") if isinstance(m.get("init_from"), dict)
+                else m.get("init_from"),
+                reconstructed_class=_reconstructed_class(m) if m else None,
                 manifest_sha256=sha256_file(leaf / "manifest.json") if (leaf / "manifest.json").is_file() else None,
                 problems=problems)
+
+
+def _reconstructed_class(manifest):
+    from ro.convergence_quality import convergence_class
+
+    try:
+        return convergence_class(manifest)
+    except Exception as exc:  # noqa: BLE001 - recorded, never substituted
+        return f"unavailable: {type(exc).__name__}"
 
 
 def scan_campaign(source, *, verify_hashes=False):
@@ -418,6 +439,14 @@ def inventory_check(scan, *, include_sin):
                 leaf_status=dict(status), key_status=dict(Counter(key_status.values())),
                 partial_or_failed_keys=sorted(k for k, v in key_status.items() if v != "complete"),
                 quality=dict(Counter(str(l["gate"]) for key in existing for l in by_key[key])),
+                # The raw manifest gate and today's reconstruction are kept apart; neither overwrites the other.
+                reconstructed_quality=dict(Counter(str(l["reconstructed_class"]) for key in existing
+                                                   for l in by_key[key])),
+                gate_vs_reconstruction=sorted(f"{l['source_id']}: raw {l['gate']} / reconstructed "
+                                              f"{l['reconstructed_class']}" for key in existing for l in by_key[key]
+                                              if (l["gate"] == "PASS") != (l["reconstructed_class"] == "pass")),
+                initialized_from=sorted(f"{l['source_id']} <- {l['init_from_source']}" for l in scan["leaves"]
+                                        if l["init_from"]),
                 stop_reasons=dict(Counter(str(l["stop_reason"]) for key in existing for l in by_key[key])),
                 duplicate_keys=duplicates, missing_keys=missing, selected=sorted(f"{g}/{r}" for g, r in selected),
                 outside_grid=sorted(f"{k[0]}/{k[1]}" for k in set(by_key) - grid),
@@ -429,9 +458,14 @@ def inventory_check(scan, *, include_sin):
 
 
 def references(scan, job):
-    """Existing complete leaves of the same geometry and mesh, the template run first."""
+    """Existing complete leaves of the same geometry and mesh, the template run first.
+
+    A leaf initialised from another leaf (``init_from``) is a reference for settings,
+    mesh and layout like any other; its initial field is never compared with or
+    copied to the new fresh solve.
+    """
     rows = [l for l in scan["leaves"] if l["geo"] == job["geo"] and l["mesh"] == job["mesh"]
-            and l["status"] == "complete" and not l["init_from"]]
+            and l["status"] == "complete"]
     return sorted(rows, key=lambda l: (l["run"] != "u0p2_p6M", l["run"]))
 
 
@@ -519,6 +553,53 @@ def _same(a, b):
             and not isinstance(b, bool):
         return math.isclose(float(a), float(b), rel_tol=1e-12, abs_tol=0.0)
     return a == b
+
+
+def window_provenance(geo, manifest, table=None):
+    """The window a leaf recorded against the geometry's row of the evaluation-window table.
+
+    The table rows were decided on the production meshes (``max085``/``max060``); a
+    benchmark leaf on another mesh inherits the row (``geo_row_production_mesh``,
+    ``evaluation_window_table._require_exact_window_mesh`` is False off ``C:/ro_data``),
+    so a table mesh id different from the run mesh is expected, not a failure.
+    """
+    table = table or json.loads((REPO / "configs/evaluation_window_table.json").read_text(encoding="utf-8"))
+    row = table.get(geo) or {}
+    if not row:
+        return [f"no evaluation-window row for {geo}"]
+    problems = []
+    for field, key in (("n_lead_excluded", "n_lead_excluded"), ("excluded_length_m", "excluded_length_m"),
+                       ("window_length_m", "window_length_m"), ("window_table_version", "date"),
+                       ("window_table_mesh_id", "mesh_id")):
+        recorded, wanted = manifest.get(field), row.get(key)
+        if recorded is None:
+            problems.append(f"{field} not recorded")
+        elif isinstance(wanted, float) and isinstance(recorded, (int, float)):
+            if not math.isclose(float(recorded), wanted, rel_tol=1e-12, abs_tol=1e-12):
+                problems.append(f"{field} {recorded!r} != table {wanted!r}")
+        elif recorded != wanted:
+            problems.append(f"{field} {recorded!r} != table {wanted!r}")
+    expected_source = "geo_row_production_mesh" if row.get("mesh_id") != manifest.get("mesh_id") else "geo_id"
+    if manifest.get("window_source") != expected_source:
+        problems.append(f"window_source {manifest.get('window_source')!r}, expected {expected_source!r}")
+    return problems
+
+
+def field_coverage(job_id, expected_fields, expected_settings, compared):
+    """Each planned value must be recorded and equal on at least one existing leaf of the geometry.
+
+    A field a leaf did not record is listed as missing (never filled with a current
+    default); a key that no existing leaf of the geometry records, or reconstructs from
+    independent evidence, is a blocking reason.
+    """
+    problems = []
+    keys = [k for k, v in expected_fields.items() if v is not None] + [
+        f"solver_settings.{k}" for k in expected_settings]
+    for key in keys:
+        if not any(key not in c["unverifiable"] or key in c["reconstructed"] for c in compared):
+            problems.append(f"{job_id}: no existing leaf of this geometry records {key}; physical equivalence of "
+                            "that setting cannot be shown")
+    return problems
 
 
 def compare_manifest(expected_fields, expected_settings, manifest, *, post_run_reference=None):
@@ -635,6 +716,31 @@ def case_udf_evidence(source, leaf, velocity):
     return dict(leaf=leaf, ok=observed == expected, case_sha256=hashlib.sha256(observed).hexdigest(),
                 expected_sha256=hashlib.sha256(expected).hexdigest(),
                 reason=None if observed == expected else "bytes differ from the independent patch of the master UDF")
+
+
+def historical_case_udfs(source, scan):
+    """Case-local UDF digests of every complete existing leaf, grouped by target velocity.
+
+    The solver patches two macros of the master UDF per case (``ro.udf_patch``):
+    ``SALT_YI_INDEX`` (0, NaCl) and ``U_TARGET`` (the target velocity, ``.10g``), and
+    writes LF line ends. The master holds ``U_TARGET 0.2`` and ``SALT_YI_INDEX 0`` with
+    LF ends, so the 0.20 m/s case file is byte-identical to the master and every other
+    velocity has exactly one digest of its own. Exactly that digest is required.
+    """
+    groups, problems = {}, []
+    for leaf in scan["leaves"]:
+        if leaf["status"] != "complete" or leaf["velocity"] is None:
+            continue
+        path = source / leaf["source_id"] / UDF
+        digest = sha256_file(path) if path.is_file() and not path.is_symlink() else "missing"
+        groups.setdefault(format(leaf["velocity"], ".10g"), Counter())[digest] += 1
+    by_velocity = {}
+    for velocity, digests in sorted(groups.items()):
+        expected = planned_udf(velocity)
+        by_velocity[velocity] = dict(digests=dict(digests), reproduced=expected)
+        if set(digests) != {expected}:
+            problems.append(f"case-local UDFs at {velocity} m/s are {dict(digests)}, the independent patch is {expected}")
+    return dict(by_velocity=by_velocity, problems=problems)
 
 
 def planned_udf(velocity):
@@ -781,6 +887,13 @@ def job_stage_need_gib(disk, job_id):
     return 0.0 if row is None else row["stage_need_gib"]
 
 
+def template_path():
+    """The Fluent template case the solver of this checkout reads (``templates/``, not in git)."""
+    from configs import run_config
+
+    return REPO / "templates" / run_config.template_case_file_name
+
+
 # -- analysis --------------------------------------------------------------------------------
 def interpolation_brackets(existing, new, target_pa_per_m=25000.0):
     """Per geometry, whether PASS points measured below and above the target gradient exist.
@@ -838,18 +951,30 @@ def preflight_inputs(source, root, *, include_sin, reserve_gib, hash_meshes=True
             mismatch, unverifiable = compare_manifest(fields, solver_settings, manifest)
             if ref["mesh_sha256"] != meshes[job["id"]]["mesh_sha256"]:
                 mismatch.append(f"run mesh_sha256 {ref['mesh_sha256']} differs from the mesh file")
+            reconstructed = {}
+            for key in MESH_PROVENANCE_FIELDS:
+                if key in unverifiable and ref["mesh_sha256"] == meshes[job["id"]]["mesh_sha256"] \
+                        and meshes[job["id"]].get(key) == fields.get(key):
+                    reconstructed[key] = (f"not recorded on the run; its mesh_sha256 {ref['mesh_sha256'][:12]} is the "
+                                          f"sealed mesh whose manifest records {str(fields.get(key))[:12]}")
+            mismatch += [f"window: {w}" for w in window_provenance(job["geo"], manifest)]
             difference = template_difference(job, ref["run"])
             if set(difference) - {"run_id", "case_name", "inlet_velocity_value"}:
                 mismatch.append(f"solver template differs beyond velocity and identity: {difference}")
             compared.append(dict(source_id=ref["source_id"], mismatches=mismatch, unverifiable=unverifiable,
-                                 template_difference=difference))
+                                 reconstructed=reconstructed, template_difference=difference,
+                                 initialization="init_from " + str(ref["init_from_source"]) if ref["init_from"]
+                                 else "no init_from recorded"))
             problems += [f"{job['id']} vs {ref['source_id']}: {m}" for m in mismatch]
             case_udfs.setdefault(ref["source_id"], case_udf_evidence(source, ref["source_id"], ref["velocity"]))
+        problems += field_coverage(job["id"], fields, solver_settings, compared)
         settings[job["id"]] = dict(planned_fields=fields, planned_solver_settings=solver_settings,
                                    velocity=float(job["velocity"]), planned_case_udf_sha256=planned_udf(job["velocity"]),
                                    argv=study_argv(job, root / "jobs" / job["id"] / "a01" / "d", python="{python}"),
                                    references=compared)
     problems += [f"{e['leaf']}: case-local UDF {e['reason']}" for e in case_udfs.values() if not e["ok"]]
+    udf_by_velocity = historical_case_udfs(source, scan)
+    problems += udf_by_velocity["problems"]
     heads = sorted({l["git_head"] for l in scan["leaves"] if l["status"] == "complete"} | {
         r["git_head"] for rows in refs.values() for r in rows}, key=str)
     revisions = [head_evidence(h, sorted({j["geo"] for j in jobs})) for h in heads]
@@ -860,18 +985,21 @@ def preflight_inputs(source, root, *, include_sin, reserve_gib, hash_meshes=True
     problems += [f"path too long ({c['predicted']} > {MAX_PATH}): {c['job']} {c['worst']}"
                  for c in budget["checks"] if not c["ok"]]
     disk = disk_estimate(source, jobs, refs, meshes, reserve_gib=reserve_gib)
-    from configs import run_config
-
-    template = REPO / "templates" / run_config.template_case_file_name
+    template = template_path()
+    template_sha = sha256_file(template) if template.is_file() else None
+    if template_sha != TEMPLATE_SHA:
+        problems.append(f"template case {template} SHA-256 {template_sha} is not the checked-out template {TEMPLATE_SHA}")
     return dict(
         campaign=CAMPAIGN, include_sin=include_sin, trial=TRIAL_ID, jobs=[j["id"] for j in jobs],
         inventory=inventory, references={k: [dict(source_id=r["source_id"], run=r["run"], gate=r["gate"],
+                                                  reconstructed_class=r["reconstructed_class"],
+                                                  init_from=r["init_from_source"],
                                                   velocity=r["velocity"], git_head=r["git_head"]) for r in v]
                                          for k, v in refs.items()},
-        meshes=meshes, cad=cads, settings=settings, case_udfs=case_udfs,
+        meshes=meshes, cad=cads, settings=settings, case_udfs=case_udfs, case_udf_by_velocity=udf_by_velocity,
         udf=dict(master=f"udfs/{UDF}", sha256=sha256_file(REPO / "udfs" / UDF), expected=UDF_SHA),
         revisions=revisions, validation_overlap=overlap, path_budget=budget, disk=disk,
-        template_case=dict(path=str(template), sha256=sha256_file(template) if template.is_file() else None,
+        template_case=dict(path=str(template), sha256=template_sha, expected=TEMPLATE_SHA,
                            note="not in git and not recorded by the original runs; equivalence is checked "
                                 "on the trial through Fluent's material readbacks and recorded solver state"),
         unverifiable=sorted({u for s in settings.values() for c in s["references"] for u in c["unverifiable"]}),
@@ -879,7 +1007,8 @@ def preflight_inputs(source, root, *, include_sin, reserve_gib, hash_meshes=True
 
 
 # Keys compared between the sealed preparation and the evidence at run time.
-RUN_TIME_KEYS = ("include_sin", "jobs", "references", "meshes", "cad", "settings", "case_udfs", "udf", "revisions")
+RUN_TIME_KEYS = ("include_sin", "jobs", "references", "meshes", "cad", "settings", "case_udfs", "case_udf_by_velocity",
+                 "udf", "revisions", "template_case")
 
 
 def stable(inputs):

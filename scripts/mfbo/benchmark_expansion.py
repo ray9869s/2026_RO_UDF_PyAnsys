@@ -32,7 +32,9 @@ import json
 import math
 import os
 import platform
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -51,7 +53,9 @@ from mfbo.validation_20261216 import runner_lock, utc_now, verify_receipt  # noq
 from mfbo.validation_worker import child_env, disk_check, process_watch, safe_copy, source_material_states  # noqa: E402
 from ro import benchmark_expansion as bx  # noqa: E402
 from ro.convergence_quality import convergence_class  # noqa: E402
-from ro.infrastructure_failure import AMBIGUOUS, classify_stage_failure, stage_transcripts  # noqa: E402
+from ro.infrastructure_failure import (  # noqa: E402
+    AMBIGUOUS, classify_stage_failure, decode_output, stage_transcripts,
+)
 from ro.mesh_spec import read_git_head  # noqa: E402
 from ro.process_ownership import cleanup_problem  # noqa: E402
 from ro.report_binding import report_binding_status  # noqa: E402
@@ -79,6 +83,32 @@ class StageFailed(RuntimeError):
     """The CFD stage ran Fluent and failed without an infrastructure cause."""
 
     failure_class = "cfd_stage"
+
+    def __init__(self, message, signature=None):
+        super().__init__(message)
+        self.signature = signature
+
+
+_ERROR_LINE = re.compile(r"error|exception|traceback|failed|failure|refus|diverg|abort|fatal", re.IGNORECASE)
+_NORMALIZE = (
+    (re.compile(r"[A-Za-z]:[\\/][^\s'\"]*|(?<![\w.])/[^\s'\"]+"), "<path>"),
+    (re.compile(r"\b(?:P_p\d+_h\d+|M_c\d+|D\d{4}_a\d+|S_a\d+_l\d+|REF_empty|MFP_\w+)\b"), "<geo>"),
+    (re.compile(r"\bu\d+p\d+_p\d+M\b"), "<run>"),
+    (re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?|\d{8}T\d{6}Z"), "<time>"),
+    (re.compile(r"\b(?:pid|PID)[ =:]*\d+"), "pid <n>"),
+    (re.compile(r"\b[0-9a-f]{8,}\b"), "<hex>"),
+    (re.compile(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?"), "<n>"),
+    (re.compile(r"\s+"), " "),
+)
+
+
+def failure_signature(mode, text):
+    """A cause that stays the same across geometries, runs, times, PIDs and temporary paths."""
+    lines = [l for l in (text or "").splitlines() if l.strip()]
+    line = next((l for l in reversed(lines) if _ERROR_LINE.search(l)), lines[-1] if lines else "no output")
+    for pattern, token in _NORMALIZE:
+        line = pattern.sub(token, line)
+    return f"{mode}: {line.strip()[:200]}"
 
 
 # -- paths -------------------------------------------------------------------------
@@ -201,8 +231,14 @@ class BenchmarkJob:
         if mesh.get("log_sha256"):
             files[f"mesh_log_{j['mesh']}.txt"] = mesh["log_sha256"]
         for name, digest in files.items():
-            safe_copy(self.root, origin / name, model / name, expected=digest)
-            safe_copy(self.root, model / name, local / name, expected=digest, link_local=name.endswith(".msh.h5"))
+            safe_copy(self.root, origin / name, model / name, expected=digest)   # a copy, never a link
+            if name.endswith(".msh.h5"):
+                if os.path.samefile(origin / name, model / name):
+                    raise Blocked(f"Staged mesh is the campaign_v3 file itself: {model / name}")
+                read_only(model / name)
+                link_read_only(self.root, model / name, local / name, digest)
+            else:
+                safe_copy(self.root, model / name, local / name, expected=digest)
         return local
 
     def mode(self):
@@ -289,7 +325,8 @@ class BenchmarkJob:
             raise InfrastructureBlocked(
                 f"{self.job['id']} {mode} exited {code} without Fluent output and without a confirmed cause; "
                 f"see {log}. Review before --resume.", failure_class="infrastructure_ambiguous")
-        raise StageFailed(f"{self.job['id']} {mode} exited {code}; see {log}")
+        signature = failure_signature(mode, decode_output(log.read_bytes()[-65536:]))
+        raise StageFailed(f"{self.job['id']} {mode} exited {code} ({signature}); see {log}", signature)
 
     # verification
     def references(self):
@@ -324,6 +361,13 @@ class BenchmarkJob:
         case_udf = (leaf / UDF).read_bytes() if (leaf / UDF).is_file() else b""
         check("case_udf", case_udf == expected_udf, dict(case_sha256=sha256_file(leaf / UDF) if case_udf else None,
                                                          expected_sha256=hashlib.sha256(expected_udf).hexdigest()))
+        history = (self.sealed["case_udf_by_velocity"]["by_velocity"].get(format(float(j["velocity"]), ".10g")) or {})
+        check("case_udf_vs_existing_velocity", not history or set(history["digests"]) == {
+            hashlib.sha256(case_udf).hexdigest()}, dict(velocity=j["velocity"], existing=history.get("digests"),
+                                                        note=None if history else "no existing leaf at this velocity"))
+        staged = self.data / "meshes" / j["family"] / j["geo"] / j["mesh"] / f"{j['geo']}_{j['mesh']}.msh.h5"
+        check("staged_mesh_unchanged", staged.is_file() and sha256_file(staged) == sealed_mesh
+              and not os.access(staged, os.W_OK), str(staged))
         settings = self.sealed["settings"][j["id"]]
         references = []
         for ref in self.references():
@@ -346,7 +390,7 @@ class BenchmarkJob:
             reference_materials, basis = trial_materials, "approved trial"
         check("material_readbacks", reference_materials is not None and materials == reference_materials,
               dict(basis=basis, new=materials, reference=reference_materials))
-        init = initialization_check(leaf, self.references())
+        init = initialization_check(leaf, manifest, self.references(), [s["mode"] for s in self.stages])
         check("initialization", init["ok"], init)
         raw = read_object(reports / "raw_report_values.json").get("derived_values", {})
         layout = self.layout_check(raw)
@@ -458,6 +502,10 @@ class BenchmarkJob:
         self.stage_mesh()
         mode = self.mode()
         if mode != "verify":
+            template = bx.template_path()
+            sealed_template = self.sealed["template_case"]["sha256"]
+            if not template.is_file() or sha256_file(template) != sealed_template:
+                raise Blocked(f"Template case {template} changed after preparation (sealed {sealed_template}).")
             disk_check(self.root, self.reserve_gib, bx.job_stage_need_gib(self.sealed["disk"], self.job["id"]))
             job_queue.require_no_live_fluent(f"bx1 {self.job['id']} {mode}")
             self.launch(mode)
@@ -472,33 +520,84 @@ class BenchmarkJob:
         return result
 
 
-INITIALIZATION_MARKERS = ("Hybrid initialization completed.", "Initialize using the hybrid initialization method",
-                          "standard initialization", "init_from")
+FRESH_MARKER = "Hybrid initialization completed."            # solver_code_260616.py, fresh solves only
+REUSED_MARKERS = ("init_from: reading the source final data", "restart_continuation:", "checkpoint_resume:")
 
 
-def solver_log(leaf):
-    record = read_object(leaf / "solver_retry_record.json")
-    logs = record.get("attempt_logs") or []
-    path = leaf / Path(logs[-1]).name if logs else None
-    return path if path is not None and path.is_file() else None
+def _logs(leaf):
+    """Every solver driver log of a leaf (attempt logs and preserved worker logs)."""
+    names = ("*solver_attempt*.log", "solver_log_*.txt")
+    return sorted({p for pattern in names for p in Path(leaf).glob(pattern) if p.is_file() and not p.is_symlink()})
 
 
-def initialization_markers(leaf):
-    path = solver_log(leaf)
-    if path is None:
-        return None
-    with path.open(encoding="utf-8", errors="replace") as stream:
-        text = stream.read()
-    return sorted(m for m in INITIALIZATION_MARKERS if m in text)
+def log_initialization(leaf):
+    found = {"fresh": [], **{m: [] for m in REUSED_MARKERS}}
+    for path in _logs(leaf):
+        text = decode_output(path.read_bytes())
+        if FRESH_MARKER in text:
+            found["fresh"].append(path.name)
+        for marker in REUSED_MARKERS:
+            if marker in text:
+                found[marker].append(path.name)
+    return found
 
 
-def initialization_check(leaf, references):
-    """The fresh solve initialises the way the existing solves of this geometry did (from their logs)."""
-    new = initialization_markers(leaf)
-    rows = [dict(reference=ref.name, markers=initialization_markers(ref)) for ref in references]
-    known = [r for r in rows if r["markers"] is not None]
-    return dict(ok=new is not None and "init_from" not in (new or []) and all(r["markers"] == new for r in known),
-                new=new, references=rows, unverifiable=not known)
+def initialization_check(leaf, manifest, references, modes):
+    """The new solve started from a fresh hybrid initialization; nothing was copied in.
+
+    Existing leaves are recorded as provenance only. Their logs can lack the fresh
+    marker for reasons unrelated to how they started (a later continue or resume
+    restarts the attempt-log numbering and overwrites ``*_solver_attempt1.log``), and
+    two of them were initialised from another leaf; neither is compared with the new
+    solve or makes it fail.
+    """
+    new = log_initialization(leaf)
+    resumed = bool(new["checkpoint_resume:"])
+    problems = []
+    if not new["fresh"]:
+        problems.append(f"no '{FRESH_MARKER}' in any solver log of the new leaf")
+    if manifest.get("init_from") or new["init_from: reading the source final data"]:
+        problems.append("the new solve read an initial field from another leaf")
+    if new["restart_continuation:"]:
+        problems.append("the new leaf was continued")
+    if resumed and "checkpoint" not in modes:
+        problems.append("a checkpoint resume the runner did not start")
+    provenance = []
+    for ref in references:
+        m = read_object(ref / "manifest.json")
+        logs = log_initialization(ref)
+        provenance.append(dict(reference=ref.name, init_from=m.get("init_from") and str(m.get("init_from"))[:200],
+                               fresh_marker_logs=logs["fresh"],
+                               reused_marker_logs={k: v for k, v in logs.items() if k != "fresh" and v}))
+    return dict(ok=not problems, problems=problems, new=new, checkpoint_resumed=resumed,
+                existing_provenance=provenance)
+
+
+def read_only(path):
+    os.chmod(path, stat.S_IREAD)
+
+
+def link_read_only(root, model, local, digest):
+    """Hard-link the read-only staged mesh into the attempt (same file, so the same read-only attribute)."""
+    contained(root, model)
+    contained(root, local)
+    if local.exists():
+        if not os.path.samefile(model, local) and sha256_file(local) != digest:
+            raise Blocked(f"Attempt mesh differs from the staged mesh: {local}")
+    else:
+        local.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(model, local)
+        except PermissionError:   # a platform that refuses to link a read-only file
+            os.chmod(model, stat.S_IREAD | stat.S_IWRITE)
+            try:
+                os.link(model, local)
+            finally:
+                read_only(model)
+    if sha256_file(local) != digest:
+        raise Blocked(f"Staged mesh SHA-256 changed: {local}")
+    if os.access(local, os.W_OK):
+        raise Blocked(f"Staged mesh is writable: {local}")
 
 
 def npz_areas(path):
@@ -550,6 +649,28 @@ def trial_material_states(root, state, queue):
     return read_object(root / entry["result"]).get("materials")
 
 
+def record_failure(state, job_id, signature):
+    """Count consecutive execution failures; at the limit the whole queue is blocked. True when blocked.
+
+    The streak lives in the state file, so a restart or ``--resume`` keeps it; only a
+    finished, verified solve resets it. License failures and processes of unproven
+    ownership never reach this: they block at the first occurrence.
+    """
+    streak = state.setdefault("failure_streak", dict(count=0, failures=[]))
+    streak["count"] += 1
+    streak["failures"].append(dict(job=job_id, signature=signature, at=utc_now()))
+    recent = [f["signature"] for f in streak["failures"][-bx.FAILURE_STREAK_LIMIT:]]
+    if streak["count"] < bx.FAILURE_STREAK_LIMIT:
+        return False
+    same = len(set(recent)) == 1
+    state["queue_block"] = dict(
+        reason=f"{streak['count']} consecutive execution failures"
+               + (f" with the same cause ({recent[0]})" if same else f" with different causes {recent}"),
+        same_cause=same, at=utc_now(), jobs=[f["job"] for f in streak["failures"][-bx.FAILURE_STREAK_LIMIT:]])
+    print(f"QUEUE BLOCKED: {state['queue_block']['reason']}", flush=True)
+    return True
+
+
 def run_queue(root, source, queue, args):
     state_file = contained(root, root / STATE)
     state = load_state(root, queue)
@@ -562,6 +683,12 @@ def run_queue(root, source, queue, args):
         raise ValueError(f"--only names jobs outside the queue: {sorted(set(only) - set(ids))}")
     if not approved and only != [queue["trial"]]:
         raise Blocked(f"Run the single trial first (--only {queue['trial']}), then review-trial --approve.")
+    if state.get("queue_block"):
+        if not args.resume:
+            raise Blocked(f"Queue blocked: {state['queue_block']['reason']}. Check the host and the failed keys, "
+                          "then --resume (the failure streak is kept).")
+        state.setdefault("queue_block_history", []).append({**state.pop("queue_block"), "resumed_at": utc_now()})
+        atomic_json(state_file, state)
     errors = False
     with LOCK(root, "benchmark"):
         if not any(e["attempts"] for e in state["jobs"].values()):
@@ -618,6 +745,11 @@ def run_queue(root, source, queue, args):
                     atomic_json(result_path, result)
                 entry.update(status="completed", result=result_path.relative_to(root).as_posix(),
                              quality=result["quality"])
+                # A finished, verified solve ends a failure streak (a quality hold is a finished solve).
+                if state.get("failure_streak", {}).get("count"):
+                    state.setdefault("failure_streak_history", []).append(
+                        {**state["failure_streak"], "reset_by": j["id"], "at": utc_now()})
+                state["failure_streak"] = dict(count=0, failures=[])
                 print(f"COMPLETED {j['id']} quality={result['quality']} "
                       f"dp={result['metrics']['response']['pressure_gradient_pa_per_m']}", flush=True)
             except DiskBlocked as exc:
@@ -632,9 +764,12 @@ def run_queue(root, source, queue, args):
                 print(f"BLOCKED {j['id']} ({entry['failure_class']}): {exc}")
                 break
             except StageFailed as exc:
-                entry.update(status="failed", reason=str(exc), failure_class=exc.failure_class)
+                entry.update(status="failed", reason=str(exc), failure_class=exc.failure_class,
+                             failure_signature=exc.signature)
                 errors = True
                 print(f"FAILED {j['id']}: {exc}")
+                if record_failure(state, j["id"], exc.signature):
+                    break
             except (Blocked, Unavailable) as exc:
                 entry.update(status="blocked", reason=str(exc), failure_class=getattr(exc, "failure_class", None)
                              or "verification")
@@ -651,6 +786,8 @@ def run_queue(root, source, queue, args):
                     handle.write(traceback.format_exc())
                 errors = True
                 print(f"{entry['status'].upper()} {j['id']} ({entry['failure_class']}): {entry['reason']}", flush=True)
+                if entry["status"] == "failed":
+                    record_failure(state, j["id"], failure_signature("controller", f"{type(exc).__name__}: {exc}"))
                 break
             finally:
                 entry.setdefault("history", []).append(dict(attempt=directory.name, status=entry["status"],
@@ -820,6 +957,8 @@ def main(argv=None, *, paths=host_paths):
     if args.command == "status":
         approved = (root / REVIEW).is_file()
         print(f"trial {queue['trial']} approved={approved}")
+        streak = state.get("failure_streak") or {}
+        print(f"failure_streak={streak.get('count', 0)} queue_block={state.get('queue_block')}")
         for j in queue["jobs"]:
             e = state["jobs"][j["id"]]
             print(j["id"], j["geo"], j["velocity"], j["mesh"], e.get("status"), e.get("quality") or "",
