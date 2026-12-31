@@ -42,14 +42,18 @@ EXTRACT_RECOVERY_CAMPAIGN = "vrx"
 # Fresh seed-3 searches (Jobs 30, 31) after the 2026-12-26 license outage. As short as
 # vr6, so every BO path has exactly the length the Q6 recovery already produced.
 SEED3_RECOVERY_CAMPAIGN = "vr7"
+# The campaign_v3 benchmark expansion: fresh solves of the missing geometry x velocity
+# keys on the original benchmark meshes (ro.benchmark_expansion). Its own short root.
+BENCHMARK_EXPANSION_CAMPAIGN = "bx1"
 NEW_RECOVERY_CAMPAIGNS = (Q1_RECOVERY_CAMPAIGN, R01_RECOVERY_CAMPAIGN, Q6_RECOVERY_CAMPAIGN, RECOVERY_CAMPAIGN,
-                          Q6_SMOKE_CAMPAIGN, EXTRACT_RECOVERY_CAMPAIGN, SEED3_RECOVERY_CAMPAIGN)
+                          Q6_SMOKE_CAMPAIGN, EXTRACT_RECOVERY_CAMPAIGN, SEED3_RECOVERY_CAMPAIGN,
+                          BENCHMARK_EXPANSION_CAMPAIGN)
 ALL_CAMPAIGNS = (CAMPAIGN, INIT_RECOVERY_CAMPAIGN, Q5_RECOVERY_CAMPAIGN, *NEW_RECOVERY_CAMPAIGNS)
 # Campaigns whose leaves may receive the validation membrane export (CP-A/B/C and
 # per-face fields). The Q6 roots run native extraction only; the orchestration
 # root holds no leaves. Anything else, including historical data, is refused.
 MEMBRANE_CAMPAIGNS = (CAMPAIGN, INIT_RECOVERY_CAMPAIGN, Q5_RECOVERY_CAMPAIGN, Q1_RECOVERY_CAMPAIGN,
-                      R01_RECOVERY_CAMPAIGN, EXTRACT_RECOVERY_CAMPAIGN)
+                      R01_RECOVERY_CAMPAIGN, EXTRACT_RECOVERY_CAMPAIGN, BENCHMARK_EXPANSION_CAMPAIGN)
 HISTORICAL_PARTS = {"ro_data", "campaign_v3", "mfbo3d", "meshstudy", "campaign_reextract_v2"}
 STANDARD = "max035_min006_cpg5_bl4_peel2_y1h020_bms034"
 FINE = STANDARD.removesuffix("034") + "020"

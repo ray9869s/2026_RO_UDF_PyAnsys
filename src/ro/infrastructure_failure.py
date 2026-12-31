@@ -68,6 +68,22 @@ def _read_text(path: Path) -> str:
             head = handle.read(READ_LIMIT // 2)
             handle.seek(size - READ_LIMIT // 2)
             data = head + b"\n" + handle.read()
+    return decode_output(data)
+
+
+def decode_output(data: bytes) -> str:
+    """Text of a Windows log whatever its encoding; never raises.
+
+    UTF-8 and CP949 keep ASCII bytes as they are, so an English license message
+    survives ``errors="replace"``. A UTF-16 log (BOM, or NUL bytes between ASCII
+    characters, as PowerShell redirection writes) would hide it, so it is decoded
+    as UTF-16 first.
+    """
+    sample = data[:4096]
+    if sample.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", "replace")
+    if len(sample) >= 16 and sample[1::2].count(0) > 0.4 * (len(sample) // 2):
+        return data.decode("utf-16-le", "replace")
     return data.decode("utf-8", "replace")
 
 

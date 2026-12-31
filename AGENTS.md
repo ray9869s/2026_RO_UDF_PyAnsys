@@ -75,6 +75,13 @@ CLI scripts need the host or WSL venv (`pip install -e .`). Pytest uses
   `--max-aspect-ratio 250` selects sensitivity meshes for emission,
   mesh tables, comparisons, and seminar CSVs. `--compare` reads
   `campaign_reextract_v2`. It does not launch Fluent on import.
+- `scripts/mfbo/benchmark_expansion.py` — the campaign_v3 benchmark
+  expansion (`C:/ro_data_mfbo/bx1`): the 60 missing geometry x velocity keys
+  (36 by default, the 24 sinusoidal ones only with `--include-sin`), each the
+  original campaign_v3 solve command with `--require-mesh` on the original
+  mesh. `plan` (WSL), read-only `preflight`, `prepare`, `run --only b01` (the
+  single trial), `review-trial --approve`, then `run`. See
+  `docs/BENCHMARK_EXPANSION_BX1.md`.
 - `scripts/mfbo/job_queue.py` — one job at a time. Sidecars are
   `<queue>.state.json`, `<queue>.lock`, `<queue>.stop`,
   `<queue>.summary.log`, and `logs/<id>.log`. Exit 0 when nothing failed,

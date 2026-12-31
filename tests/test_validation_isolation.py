@@ -22,7 +22,7 @@ from ro.manifest import read_run_manifest, write_run_manifest
 from ro.paths import using_data_root
 from ro.solver_common import sha256_file
 from ro.validation_campaign import (
-    CAMPAIGN, EXTRACT_RECOVERY_CAMPAIGN, INIT_RECOVERY_CAMPAIGN, MEMBRANE_CAMPAIGNS, Q1_RECOVERY_CAMPAIGN,
+    BENCHMARK_EXPANSION_CAMPAIGN, CAMPAIGN, EXTRACT_RECOVERY_CAMPAIGN, INIT_RECOVERY_CAMPAIGN, MEMBRANE_CAMPAIGNS, Q1_RECOVERY_CAMPAIGN,
     Q5_RECOVERY_CAMPAIGN, Q6_RECOVERY_CAMPAIGN, R01_RECOVERY_CAMPAIGN, UDF, atomic_json, membrane_leaf,
     queue_fingerprint, unlinked, workspace,
 )
@@ -44,6 +44,8 @@ def job_record(campaign, jid, pair):
                     source_id=f"campaign_v3/runs/{FAMILY}/{GEO_ID}/{MESH_ID}/{RUN_ID}")
     if campaign == EXTRACT_RECOVERY_CAMPAIGN:
         return dict(id=jid, group="Q1", kind="extract_only", **identity, source={"final_sha256": pair})
+    if campaign == BENCHMARK_EXPANSION_CAMPAIGN:
+        return dict(id=jid, group="G1", kind="benchmark_solve", **identity, velocity="0.05", trial=True)
     return dict(id=jid, group="Q1", kind="solve", **identity)
 
 
@@ -128,6 +130,7 @@ def refused(monkeypatch, capsys, data, leaf, match, **overrides):
 @pytest.mark.parametrize("campaign,jid", [
     (CAMPAIGN, "1"), (Q1_RECOVERY_CAMPAIGN, "2"), (INIT_RECOVERY_CAMPAIGN, "17A"),
     (Q5_RECOVERY_CAMPAIGN, "25"), (R01_RECOVERY_CAMPAIGN, "R01"), (EXTRACT_RECOVERY_CAMPAIGN, "26B"),
+    (BENCHMARK_EXPANSION_CAMPAIGN, "b01"),
 ])
 def test_every_approved_validation_leaf_reaches_fluent(tmp_path, monkeypatch, capsys, campaign, jid):
     root, data, leaf = campaign_leaf(tmp_path.resolve() / "s", campaign, jid)
@@ -138,7 +141,8 @@ def test_every_approved_validation_leaf_reaches_fluent(tmp_path, monkeypatch, ca
 
 def test_approved_campaigns_are_explicit():
     assert set(MEMBRANE_CAMPAIGNS) == {CAMPAIGN, Q1_RECOVERY_CAMPAIGN, INIT_RECOVERY_CAMPAIGN,
-                                       Q5_RECOVERY_CAMPAIGN, R01_RECOVERY_CAMPAIGN, EXTRACT_RECOVERY_CAMPAIGN}
+                                       Q5_RECOVERY_CAMPAIGN, R01_RECOVERY_CAMPAIGN, EXTRACT_RECOVERY_CAMPAIGN,
+                                       BENCHMARK_EXPANSION_CAMPAIGN}
     with pytest.raises(TypeError):
         workspace("/x/validation_20261216")   # no default campaign
     with pytest.raises(ValueError, match="Unknown validation campaign"):
