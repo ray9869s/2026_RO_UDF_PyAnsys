@@ -55,7 +55,8 @@ mesh (`--max-aspect-ratio 250`); all others the standard
   checkpoint interval, mesh and spec hashes, Intel MPI, 50 processors, the
   campaign_v3 QoI stop, solver max iterations / residual / operating pressure
   / viscous model); the solver template may differ only in velocity and
-  identity;
+  identity; two documented differences of 0.20 m/s leaves are accepted and
+  recorded (see "Stage 1 findings");
 - UDF: `udfs/260822_RO_UDF.c` must be `a744d829...dffe`; at every original
   `git_head` the UDF must be byte-identical, the critical literals of
   `run_config.py` / `batch_config.py` and the evaluation-window rows of the
@@ -145,8 +146,8 @@ a new attempt and the old one stays as evidence.
 - **Fields older revisions did not write.** A field missing on a leaf is
   listed, never filled with a current default. `mesh_spec_sha256` and
   `mesh_spec_effective_sha256` are reconstructed from the run's `mesh_sha256`
-  (the sealed mesh whose manifest records them) and the reconstruction is
-  recorded. Any other planned value must be recorded and equal on at least one
+  (the sealed mesh; for the effective hash see "Stage 1 findings") and the
+  reconstruction is recorded. Any other planned value must be recorded and equal on at least one
   existing leaf of the geometry; otherwise preflight blocks with that reason.
 - **Acceptance.** The raw manifest gate and today's reconstruction
   (`convergence_class`) are reported side by side and never overwrite each
@@ -164,3 +165,75 @@ a new attempt and the old one stays as evidence.
   The staged mesh in `bx1/models` is a copy of the campaign_v3 file (never a
   link), made read-only, and hard-linked into each attempt; the hash and the
   read-only state are verified after every key.
+
+## Stage 1 findings (2026-12-31, revision `cafe2bb`) and how bx1 treats them
+
+The first server preflight reported 106 mismatches in three groups. None is a
+difference in geometry, mesh, UDF, physics or discretisation.
+
+- **Effective mesh-spec hash (70).** Three hashes are kept apart:
+  `mesh_sha256` is the mesh file, `mesh_spec_sha256` the bytes of the whole
+  spec file, `mesh_spec_effective_sha256` the settings that file resolves to
+  for one geometry. The solver records the mesh manifest's effective hash,
+  else the requested one; the plan took the mesh manifest's only, which is
+  absent on meshes older than `3c7cf47`. The planned value is now computed
+  from the resolved settings (`effective_spec_evidence`), must equal the mesh
+  manifest's hash when there is one, and otherwise needs every recorded mesh
+  parameter to equal those settings. No run manifest supplies it. The hash is
+  the same for the standard and `_ar250` meshes (the aspect ceiling is not a
+  spec field); mesh id, threshold and file hash tell those apart.
+- **CP in the stop (30).** The campaign_v3 stop at `7f4ad9b`..`ae98e7c` always
+  held the CP monitor next to LMH and spacer dP. `430bf9b` (2026-11-19) took
+  it out; the leaves at the other speeds come from later revisions.
+- **Iteration cap 2500 (6).** D1225_a45, D1225_a60 and D2450_a60 at 0.20 m/s.
+  The first continue code (`571b3c2`) wrote each chunk's target (2000 + 500)
+  into `solver_settings.max_iterations`. `2728bc0` moved targets to the
+  `continue` record but restores whatever cap it finds. The cap of the
+  original solve stays on the first archived attempt
+  (`solver_settings_attempts`). The cap is not `iterations_run`, and neither
+  is the acceptance gate.
+
+The history is read from git; that each leaf's manifest agrees with it is
+checked on the server by preflight, which blocks when it does not.
+
+| Class | Fields | Rule |
+| --- | --- | --- |
+| identical | pressure, inlet, UDF, analytic C_wall, mesh and spec hashes, residual target, operating pressure, viscous model and state, schemes, ramp, stop criterion and window, CP monitor and scope, evaluation window | any recorded difference blocks |
+| execution policy | `qoi_stop_include_cp` with `qoi_stop_reports`; `max_iterations` | only the two rules below, only on `u0p2_p6M` |
+
+- `cp_window_in_stop_before_430bf9b`: the leaf records CP in the stop, its
+  reports are LMH, dP and `cp_window` (never `cp_live`), and the code at its
+  `git_head` always put CP there, or the leaf was continued by code that
+  inherits the recorded rule.
+- `continue_target_recorded_as_cap_before_2728bc0`: the cap is a chunk target
+  of the leaf's own `continue` record and its first archived attempt has the
+  planned cap.
+
+`compare_reference` is the only comparison with an existing leaf. Preflight,
+prepare, the check before `run` and the check of a finished key all use it;
+accepted variations are printed (`VARIATION`), sealed in the queue
+(`historical_variations`), and each receipt must reproduce the sealed ones.
+The variations never apply to the new run: `new_run_problems` requires its
+own plan (CP out of the stop, cap 2000) on a finished key, before an
+extraction-only recovery and before a checkpoint resume.
+
+Preflight also covers what used to be checked only after a solve: the planned
+policy must be the one every existing leaf at that velocity records (`POLICY`
+lines list all 95 leaves by velocity), the stop reports and CP monitor are
+compared, the existing leaves of a geometry must agree on viscous state,
+schemes, window layout, material readbacks and inlet flow per velocity, and
+the trial needs a leaf with material readbacks.
+
+A checkpoint resume restarts the attempt-log numbering and overwrites the log
+with the fresh-initialisation line. The attempt's own `stage_NN_fresh.log`
+carries the same output and now counts as evidence.
+
+**Comparability.** The stop rule decides when iterations end; the CP monitor
+is a report definition, and reported CP is extracted from the final fields.
+All stop conditions must hold together, so CP in the stop can only make a
+solve run as long or longer. A leaf that ended at its cap was not ended by
+either rule. For a new solve that ends before the cap, read its `cp_window`
+history and the gate before comparing its CP with 0.20 m/s
+(`monitor_trend_last*_cp` reads `cp_live` only and stays blank). A continued
+leaf differs in convergence depth, not in the model; its `iterations_run` is on
+the `VARIATION` line.

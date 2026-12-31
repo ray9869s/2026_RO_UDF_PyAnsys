@@ -10,7 +10,9 @@ can fail (license, no output, CFD failure). Nothing launches Fluent.
 
 from __future__ import annotations
 
+import collections
 import contextlib
+import copy
 import hashlib
 import json
 import os
@@ -20,11 +22,12 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from helpers import REPO_ROOT
+from helpers import REPO_ROOT, load_solver_code
 from ro import benchmark_expansion as bx
 from ro.campaign_geo_ids import CAMPAIGN_GEO_ID_ORDER, family_for_geo_id
 from ro.infrastructure_failure import classify_stage_failure, decode_output
 from ro.mesh_spec import read_git_head
+from ro.solve_checkpoint import checkpoint_case_path, checkpoint_data_path
 from ro.solver_common import sha256_file
 from ro.udf_patch import patch_case_udf
 from ro.validation_campaign import PRESSURE, STANDARD, UDF, Blocked, atomic_json, read_object
@@ -46,6 +49,43 @@ AUDITED_CASE_UDF = {
 # u0p2 leaves initialised from u0p1 (Stage 0).
 NO_FRESH_MARKER = {"D0817_a60", "D1225_a30", "D2450_a30", "S_a193_l6930"}
 INIT_FROM = {("D1225_a30", "u0p2_p6M"), ("D2450_a30", "u0p2_p6M")}
+# Stage 1 (2026-12-31): what the existing manifests record. The standard meshes predate
+# mesh_spec_effective_sha256 while runs since 3c7cf47 record it; 0.20 m/s was solved with cp_window in
+# the stop (before 430bf9b); three continued leaves carry a chunk target as their cap, and the stopped
+# continue of D2450_a60 left no stop fields.
+EFFECTIVE_SHA = "6832b3e5ca66182f8b408b242a10783661cc5ac82a6bb0a0d2aefa4cc448e2c2"
+REV_CP_STOP = "ae98e7c9c95e2a3efd56bd045f26d0a29354cfc2"
+REV_INIT_FROM = "9e3623664f78f1dfe187bdd83c39f2fc9e190927"
+REV_U010_U015 = "8cdc3b701beebe9bd5f0c2dccc72484987e643a9"
+REV_U005_U025 = "eb5e8cba5a0f47f786409362a26487692735a0a7"
+CAP_2500 = {"D1225_a45", "D1225_a60", "D2450_a60"}
+CONTINUE = {"start": 2000, "target": 4000, "continue_every": 500,
+            "chunks": [{"iterations": 2500, "stop_reason": "max_iter_reached"}]}
+
+
+def as_audited(geo, run, manifest):
+    """One existing manifest as the server holds it, from the plan-shaped one."""
+    m = copy.deepcopy(manifest)
+    m["git_head"] = {"u0p1_p6M": REV_U010_U015, "u0p15_p6M": REV_U010_U015}.get(run, REV_U005_U025)
+    if run != "u0p2_p6M":
+        return m
+    if (geo, run) in INIT_FROM:
+        return {**m, "git_head": REV_INIT_FROM}
+    if geo in bx.AR250_GEOMETRIES:
+        return {**m, "git_head": REV_U010_U015}
+    m.update(git_head=REV_CP_STOP, qoi_stop_include_cp=True, qoi_stop_reports=[*bx.STOP_REPORTS, "cp_window"])
+    m.pop("mesh_spec_effective_sha256")
+    if geo in CAP_2500:
+        m["solver_settings_attempts"] = [{"solver_attempt_id": "first", "solver_settings": dict(m["solver_settings"])}]
+        m["solver_settings"]["max_iterations"] = 2500
+        m.update(iterations_run=2500, **{"continue": copy.deepcopy(CONTINUE)})
+    if geo == "D2450_a60":
+        for key in ("qoi_initial_values_to_ignore", "qoi_previous_values_to_consider", "qoi_stop_criterion",
+                    "qoi_stop_include_cp", "qoi_window_after_ramp", "qoi_stop_reports", "cp_monitor_name",
+                    "cp_monitor_scope", "ramp_full_iteration"):
+            m.pop(key)
+        m["final_provenance"] = "repaired_from_iter_2500"
+    return m
 
 
 def layout(geo):
@@ -99,9 +139,13 @@ def geo_plan(geo):
             manifest["spacer_boundary_layers"] = "skipped"
         if job["mesh"] == bx.AR250_MESH:
             manifest.update(max_aspect_ratio_threshold=250.0, aspect_ratio_gate="hard")
+        else:
+            manifest.pop("mesh_spec_effective_sha256")   # as on the server
         plan = bx.planned_study(job, "/nonexistent/bx1/jobs/x/a01/d", manifest)
         fields, settings = bx.expected_run_fields(plan, manifest)
-        _GEO_CACHE[geo] = dict(pmdb=pmdb, mesh_bytes=mesh_bytes, mesh_manifest=manifest, fields=fields,
+        planned = dict(planned_fields=fields, planned_solver_settings=settings,
+                       planned_stop_record=bx.expected_stop_record(plan))
+        _GEO_CACHE[geo] = dict(planned=planned, plan=plan, pmdb=pmdb, mesh_bytes=mesh_bytes, mesh_manifest=manifest, fields=fields,
                                settings=settings, family=job["family"], mesh=job["mesh"])
     return _GEO_CACHE[geo]
 
@@ -114,7 +158,7 @@ def run_manifest(geo, run, velocity, *, gate="PASS", **changes):
         u_mean_ms=None, **g["fields"],
         solver_settings=dict(g["settings"], viscous_state={"model": "laminar"}, discretization_schemes={"p": "second"},
                              turbulent_schmidt_number=None),
-        ramp_full_iteration=150, qoi_stop_reports=["lmh", "dp"], cp_monitor_name="cp_window", cp_monitor_scope="window",
+        **g["planned"]["planned_stop_record"],
         n_lead_excluded=row["n_lead_excluded"], excluded_length_m=row["excluded_length_m"],
         window_length_m=row["window_length_m"], window_table_version=row["date"],
         window_source="geo_row_production_mesh", window_table_mesh_id=row["mesh_id"], convergence_quality=gate, stop_reason="max_iter_reached",
@@ -150,7 +194,7 @@ def write_reports(leaf, geo, velocity, manifest, *, membrane=False, cells=None):
                       bulk_metadata={"boundary_cup_mol_m3": []})
 
 
-def write_leaf(leaf, geo, velocity, *, gate="PASS", membrane=False, cells=None, fresh=True, **changes):
+def write_leaf(leaf, geo, velocity, *, gate="PASS", membrane=False, cells=None, fresh=True, audited=False, **changes):
     run = bx.run_id(velocity)
     leaf.mkdir(parents=True, exist_ok=True)
     pair = []
@@ -160,6 +204,8 @@ def write_leaf(leaf, geo, velocity, *, gate="PASS", membrane=False, cells=None, 
         pair.append(sha256_file(path))
     manifest = run_manifest(geo, run, velocity, gate=gate, final_case_sha256=pair[0], final_data_sha256=pair[1],
                             **changes)
+    if audited:
+        manifest = as_audited(geo, run, manifest)
     atomic_json(leaf / "manifest.json", manifest)
     (leaf / UDF).write_bytes(patch_case_udf(MASTER, 0, float(velocity)))
     log = leaf / f"{geo}__{leaf.parts[-2]}__{run}__solver_attempt1.log"
@@ -204,7 +250,7 @@ def build_source(tmp_path, monkeypatch, *, skip=(), extra=()):
             if ((geo, run) in candidates and (geo, run) not in extra) or (geo, run) in skip:
                 continue
             init = {"leaf": f"campaign_v3/runs/{family}/{geo}/{mesh}/u0p1_p6M"} if (geo, run) in INIT_FROM else None
-            write_leaf(source / "campaign_v3/runs" / family / geo / mesh / run, geo, velocity,
+            write_leaf(source / "campaign_v3/runs" / family / geo / mesh / run, geo, velocity, audited=True,
                        fresh=geo not in NO_FRESH_MARKER, **({"init_from": init} if init else {}))
     return source
 
@@ -328,7 +374,8 @@ def test_preflight_passes_on_the_audited_inventory_and_writes_nothing(tmp_path, 
     assert found["path_budget"]["passed"] and found["disk"]["need_gib"] > 80
     assert {"retained_gib", "staged_mesh_gib", "peak_transient_gib", "failed_retry_gib"} <= set(found["disk"])
     assert all(e["ok"] for e in found["case_udfs"].values())
-    assert [r["head"] for r in found["revisions"]] == [HEAD] and found["revisions"][0]["problems"] == []
+    assert {r["head"] for r in found["revisions"]} == {REV_CP_STOP, REV_INIT_FROM, REV_U010_U015, REV_U005_U025}
+    assert all(r["problems"] == [] for r in found["revisions"])
     assert found["settings"]["b01"]["references"][0]["source_id"].endswith("P_p80_h00/" + STANDARD + "/u0p2_p6M")
     assert found["meshes"]["b31"]["mesh_sha256"] == geo_plan("D1225_a30")["mesh_manifest"]["mesh_sha256"]
     assert tree_fingerprint(source) == before
@@ -492,6 +539,36 @@ class FakeStudy:
                        else f"Error: floating point exception in {geo} after {len(self.calls)} iterations\n")
             stdout.write(message.encode())
             return 1, False
+        if action == "interrupt_at_checkpoint":
+            write_leaf(leaf, geo, velocity, stop_reason="RUNNING", iterations_run=400)
+            for f in [*leaf.glob("*_final.*.h5"), *(f for f in (leaf / "post").rglob("*") if f.is_file())]:
+                f.unlink()
+            manifest = read_object(leaf / "manifest.json")
+            for key in ("final_case_sha256", "final_data_sha256", "convergence_quality"):
+                manifest.pop(key)
+            atomic_json(leaf / "manifest.json", manifest)
+            case = checkpoint_case_path(leaf, geo, run, 400)
+            case.write_bytes(b"case")
+            checkpoint_data_path(case).write_bytes(b"data")
+            stdout.write(b"Hybrid initialization completed.\n")   # the worker output is teed to the stage log
+            stdout.flush()
+            raise KeyboardInterrupt
+        if mode == "resume" and action == "ok" and not list(leaf.glob("*_final.*.h5")):
+            # A resume starts the attempt logs again at 1 and overwrites the one with the fresh line.
+            write_leaf(leaf, geo, velocity, membrane=True, fresh=False)
+            log = next(leaf.glob("*solver_attempt1.log"))
+            log.write_text("checkpoint_resume: iteration 400\n" + MATERIALS, encoding="utf-8")
+            return 0, False
+        if action in ("cp_in_stop", "cap_2500", "no_effective_hash"):
+            manifest = write_leaf(leaf, geo, velocity, membrane=True)
+            if action == "cp_in_stop":
+                manifest.update(qoi_stop_include_cp=True, qoi_stop_reports=[*bx.STOP_REPORTS, "cp_window"])
+            elif action == "cap_2500":
+                manifest["solver_settings"]["max_iterations"] = 2500
+            else:
+                manifest.pop("mesh_spec_effective_sha256")
+            atomic_json(leaf / "manifest.json", manifest)
+            return 0, False
         if action == "interrupt_after_final":
             write_leaf(leaf, geo, velocity)
             for f in (leaf / "post").rglob("*"):
@@ -571,7 +648,7 @@ def test_trial_alone_then_review_then_the_remaining_35(bench, bmod, capsys):
     assert all(jobs[j]["status"] == "pending" for j in jobs if j != "b01")
     receipt = read_object(bench.root / jobs["b01"]["result"])
     assert receipt["checks_passed"] and {c["name"] for c in receipt["checks"]} >= {
-        "case_udf", "settings_vs_existing", "material_readbacks", "window_layout", "inlet_flow_scaling", "mesh_sha256",
+        "case_udf", "settings_as_planned", "settings_vs_existing", "material_readbacks", "window_layout", "inlet_flow_scaling", "mesh_sha256",
         "initialization"}
     layout_ = next(c for c in receipt["checks"] if c["name"] == "window_layout")["detail"]
     lay = layout("P_p80_h00")
@@ -659,6 +736,9 @@ def test_unproven_process_blocks_and_nothing_is_killed(bench, bmod, monkeypatch)
     ("one_buffer", "blocked", "verification", False),
     ("no_fresh_marker", "blocked", "verification", False),
     ("init_from_log", "blocked", "verification", False),
+    ("cp_in_stop", "blocked", "verification", False),
+    ("cap_2500", "blocked", "verification", False),
+    ("no_effective_hash", "blocked", "verification", False),
 ])
 def test_stage_failures_are_classified(bench, action, status, cls, continues):
     approve_trial(bench)
@@ -804,10 +884,10 @@ def test_a_field_missing_on_existing_leaves_is_not_filled_in(tmp_path, monkeypat
     for leaf in [l for l in leaves if l.name == "u0p2_p6M"] if scope == "one" else leaves:
         manifest = read_object(leaf / "manifest.json")
         manifest.pop("qoi_stop_criterion")
-        manifest.pop("mesh_spec_effective_sha256")
+        manifest.pop("mesh_spec_effective_sha256", None)
         atomic_json(leaf / "manifest.json", manifest)
     found = preflight(source)
-    missing = [p for p in found["problems"] if "records qoi_stop_criterion" in p]
+    missing = [p for p in found["problems"] if "records qoi_stop_criterion as planned" in p]
     assert bool(missing) is blocks and not any("mesh_spec_effective_sha256" in p for p in found["problems"])
     refs = found["settings"]["b01"]["references"]
     assert all("qoi_stop_criterion" in r["unverifiable"] for r in refs[:1])
@@ -883,3 +963,208 @@ def test_staged_mesh_is_an_independent_read_only_copy(bench):
     assert not os.access(model, os.W_OK) and not os.access(attempt, os.W_OK) and os.access(original, os.W_OK)
     receipt = read_object(bench.root / state(bench)["b01"]["result"])
     assert next(c for c in receipt["checks"] if c["name"] == "staged_mesh_unchanged")["ok"]
+
+
+# -- Stage 1 findings (2026-12-31 preflight on the server: 106 mismatches) ---------------------------
+def audited(geo, run, **changes):
+    velocity = {bx.run_id(v): v for v in bx.GRID_VELOCITIES}[run]
+    return {**as_audited(geo, run, run_manifest(geo, run, velocity)), **changes}
+
+
+def test_the_106_server_mismatches_are_explained_and_recorded(tmp_path, monkeypatch, capsys, bmod):
+    """70 effective-hash, 30 CP-stop and 6 cap comparisons, on exactly the leaves the server listed."""
+    source = build_source(tmp_path, monkeypatch)
+    found = preflight(source)
+    assert found["problems"] == []
+    rows = [(jid, r) for jid, s in found["settings"].items() for r in s["references"]]
+    no_mesh_hash = {jid for jid, m in found["meshes"].items() if m["mesh_spec_effective_sha256"] is None}
+    assert len(no_mesh_hash) == 34 and no_mesh_hash.isdisjoint({"b31", "b32"})
+    recorded = [(jid, r) for jid, r in rows if jid in no_mesh_hash
+                and "mesh_spec_effective_sha256" not in r["unverifiable"]]
+    assert len(recorded) == 70 and len({r["source_id"] for _, r in recorded}) == 35
+    assert {s["planned_fields"]["mesh_spec_effective_sha256"] for s in found["settings"].values()} == {EFFECTIVE_SHA}
+    rules = collections.Counter(v["rule"] for _, r in rows for v in r["variations"])
+    assert rules == {"cp_window_in_stop_before_430bf9b": 30, "continue_target_recorded_as_cap_before_2728bc0": 6}
+    varied = found["historical_variations"]
+    assert all(name.endswith("/u0p2_p6M") for name in varied) and len(varied) == 16
+    capped = {name.split("/")[3]: e for name, e in varied.items() if e["execution"][bx.CAP_KEY] == 2500}
+    assert set(capped) == CAP_2500
+    assert all(e["execution"]["archived_caps"] == [2000] and e["execution"]["iterations_run"] == 2500
+               for e in capped.values())
+    # Each velocity keeps its own record; the planned policy is the one of 0.05 and 0.25 m/s.
+    table = found["execution_policy"]["existing_by_velocity"]
+    assert len(table["u0p2_p6M"]) == 4 and all(len(table[r]) == 1 for r in table if r != "u0p2_p6M")
+    assert found["execution_policy"]["planned"]["u0p05_p6M"] == table["u0p05_p6M"][0]["policy"]
+    bmod.print_preflight(dict(found), 1e6, args())
+    out = capsys.readouterr().out
+    assert out.count("\nVARIATION ") == 15 + 3 and "\nPOLICY u0p25_p6M 5 leaves" in out and "PROBLEM" not in out
+
+
+def test_effective_hash_is_computed_as_the_solver_stamps_it():
+    """Recorded on the mesh or not, the planned value is what solver_code_260616 writes on the run."""
+    solver = load_solver_code()
+    for geo in ("P_p80_h00", "D1225_a30"):
+        g = geo_plan(geo)
+        recorded = {**g["mesh_manifest"], "mesh_spec_effective_sha256": EFFECTIVE_SHA}
+        absent = {k: v for k, v in recorded.items() if k != "mesh_spec_effective_sha256"}
+        for manifest in (recorded, absent):
+            stamped = {}
+            solver._stamp_campaign_provenance(stamped, SimpleNamespace(**g["plan"]["solver"]), manifest)
+            fields, _ = bx.expected_run_fields(g["plan"], manifest)
+            assert fields["mesh_spec_effective_sha256"] == stamped["mesh_spec_effective_sha256"] == EFFECTIVE_SHA
+            assert fields["mesh_spec_sha256"] == stamped["mesh_spec_sha256"] != EFFECTIVE_SHA
+        assert bx.effective_spec_evidence(g["plan"], recorded)["recorded_on_mesh"] == EFFECTIVE_SHA
+        assert bx.effective_spec_evidence(g["plan"], absent)["basis"].startswith("not recorded")
+        with pytest.raises(ValueError, match="mesh manifest " + "a" * 64):
+            bx.effective_spec_evidence(g["plan"], {**absent, "mesh_spec_effective_sha256": "a" * 64})
+        with pytest.raises(ValueError, match="parameters differ.*bulk_max_size_mm"):
+            bx.effective_spec_evidence(g["plan"], {**absent, "bulk_max_size_mm": 0.020})
+    # The fingerprint does not separate _ar250 from the standard mesh; id and file hash do.
+    assert geo_plan("D1225_a30")["mesh_manifest"]["mesh_id"] != geo_plan("D1225_a45")["mesh_manifest"]["mesh_id"]
+
+
+def test_planned_stop_record_uses_the_solver_names():
+    source = bx.literal_assignments((REPO_ROOT / "scripts/solver_code_260616.py").read_text(encoding="utf-8"))
+    config = bx.literal_assignments((REPO_ROOT / "configs/run_config.py").read_text(encoding="utf-8"))
+    assert bx.STOP_REPORTS == (config["qoi_convergence_report_name"], source["QOI_STOP_PRESSURE_REPORT_NAME"])
+    assert geo_plan("P_p80_h00")["planned"]["planned_stop_record"] == dict(
+        ramp_full_iteration=150, qoi_stop_reports=["lmh_udm_avg", "pressure_drop_spacer"],
+        cp_monitor_name="cp_window", cp_monitor_scope="window")
+
+
+def test_stop_rule_is_read_from_each_original_revision():
+    old = ("7f4ad9bbc0295a6667eea7ebb3e54de29362ccc1", "ffd53e1ed214f900896e5005cd505cdc12fcf7c0", REV_CP_STOP)
+    for head in old:
+        assert bx.revision_stop_rule(head) == dict(cp_always_in_stop=True, continue_inherits_rule=False)
+    for head in (REV_INIT_FROM, REV_U010_U015, REV_U005_U025):
+        assert bx.revision_stop_rule(head) == dict(cp_always_in_stop=False, continue_inherits_rule=True)
+    assert bx.revision_stop_rule("f" * 40)["cp_always_in_stop"] is None
+
+
+def without(manifest, *keys):
+    return {k: v for k, v in manifest.items() if k not in keys}
+
+
+@pytest.mark.parametrize("geo,run,change,key", [
+    # CP in the stop: another velocity, the infeasible live monitor, code that does not explain it.
+    ("P_p80_h00", "u0p1_p6M", lambda m: {**m, "qoi_stop_include_cp": True, "git_head": REV_CP_STOP,
+                                         "qoi_stop_reports": [*bx.STOP_REPORTS, "cp_window"]}, "qoi_stop_include_cp"),
+    ("P_p80_h00", "u0p2_p6M", lambda m: {**m, "qoi_stop_reports": [*bx.STOP_REPORTS, "cp_live"],
+                                         "cp_monitor_name": "cp_live"}, "qoi_stop_include_cp"),
+    ("P_p80_h00", "u0p2_p6M", lambda m: without(m, "qoi_stop_reports"), "qoi_stop_include_cp"),
+    ("P_p80_h00", "u0p2_p6M", lambda m: {**m, "git_head": REV_U010_U015}, "qoi_stop_include_cp"),
+    ("P_p80_h00", "u0p2_p6M", lambda m: {**m, "qoi_stop_include_cp": False}, "qoi_stop_reports"),
+    ("P_p80_h00", "u0p2_p6M", lambda m: {**m, "cp_monitor_scope": "full_membrane"}, "cp_monitor_scope"),
+    # A cap that the leaf's own continue and first attempt do not explain.
+    ("D1225_a45", "u0p2_p6M", lambda m: without(m, "continue"), "max_iterations"),
+    ("D1225_a45", "u0p2_p6M", lambda m: without(m, "solver_settings_attempts"), "max_iterations"),
+    ("D1225_a45", "u0p2_p6M", lambda m: {**m, "solver_settings": {**m["solver_settings"], "max_iterations": 2600}},
+     "max_iterations"),
+    ("D1225_a45", "u0p2_p6M", lambda m: {**m, "run_id": "u0p1_p6M"}, "max_iterations"),
+    ("P_p80_h00", "u0p2_p6M", lambda m: {**m, "solver_settings": {**m["solver_settings"], "max_iterations": 2500}},
+     "max_iterations"),
+    # Nothing else has a rule.
+    ("P_p80_h00", "u0p1_p6M", lambda m: {**m, "mesh_spec_effective_sha256": "a" * 64}, "mesh_spec_effective_sha256"),
+    ("P_p80_h00", "u0p2_p6M", lambda m: {**m, "p_gauge_pa": 5.5e6}, "p_gauge_pa"),
+    ("P_p80_h00", "u0p2_p6M", lambda m: {**m, "ramp_full_iteration": 100}, "ramp_full_iteration"),
+    ("D1225_a45", "u0p2_p6M", lambda m: {**m, "solver_settings": {**m["solver_settings"], "residual_target": 1e-6}},
+     "residual_target"),
+])
+def test_an_unexplained_difference_still_blocks(geo, run, change, key):
+    planned = geo_plan(geo)["planned"]
+    assert bx.compare_reference(planned, audited(geo, run))["mismatches"] == []
+    found = bx.compare_reference(planned, change(audited(geo, run)))
+    assert any(key in m for m in found["mismatches"]), found
+
+
+def test_a_continue_under_the_later_code_keeps_the_old_stop_rule():
+    planned = geo_plan("P_p80_h00")["planned"]
+    leaf = audited("P_p80_h00", "u0p2_p6M", git_head=REV_U010_U015, **{"continue": CONTINUE})
+    found = bx.compare_reference(planned, leaf)
+    assert found["mismatches"] == [] and "keeps the stop rule" in found["variations"][0]["basis"]
+
+
+def test_a_historical_variation_never_applies_to_the_new_run():
+    planned = geo_plan("D1225_a45")["planned"]
+    new = run_manifest("D1225_a45", "u0p05_p6M", "0.05")
+    assert bx.new_run_problems(planned, new) == []
+    problems = bx.new_run_problems(planned, audited("D1225_a45", "u0p2_p6M"))
+    assert {p.split(":")[0] for p in problems} == {"qoi_stop_include_cp", "qoi_stop_reports", bx.CAP_KEY,
+                                                    "mesh_spec_effective_sha256"}
+    # Values only the solve knows are still compared with every existing leaf.
+    other = {**new, "solver_settings": {**new["solver_settings"], "viscous_state": {"model": "k-omega"}}}
+    found = bx.compare_reference(planned, audited("D1225_a45", "u0p2_p6M"), new=other)
+    assert [m.split(":")[0] for m in found["mismatches"]] == ["solver_settings.viscous_state"]
+
+
+def edit(leaf, change):
+    atomic_json(leaf / "manifest.json", change(read_object(leaf / "manifest.json")))
+
+
+def test_preflight_finds_what_would_only_block_after_the_trial(tmp_path, monkeypatch):
+    source = build_source(tmp_path, monkeypatch)
+    runs = source / "campaign_v3/runs"
+    # Another policy at a planned velocity; leaves that disagree; no material readback for the trial.
+    edit(runs / "empty/REF_empty" / STANDARD / "u0p05_p6M", lambda m: {**m, "qoi_stop_criterion": 1e-4,
+         "qoi_stop_include_cp": True, "qoi_stop_reports": [*bx.STOP_REPORTS, "cp_window"]})
+    edit(runs / "ml/M_c400" / STANDARD / "u0p1_p6M", lambda m: {
+        **m, "solver_settings": {**m["solver_settings"], "discretization_schemes": {"p": "first"}}})
+    for leaf in (runs / "pillar/P_p80_h00" / STANDARD).iterdir():
+        for log in leaf.glob("*solver_attempt1.log"):
+            log.write_text("Hybrid initialization completed.\n", encoding="utf-8")
+    problems = preflight(source)["problems"]
+    for text in ("u0p05_p6M: 1 existing leaves at this velocity record qoi_stop_include_cp=True",
+                 "existing leaves disagree on solver_settings.discretization_schemes",
+                 "no existing leaf has material readbacks to compare the trial with"):
+        assert any(text in p for p in problems), (text, problems[:5])
+    assert not any("P_p100_h30" in p for p in problems)
+
+
+def test_receipts_and_queue_keep_the_historical_variations(bench):
+    """D1225_a45 (CP in the stop, cap 2500) and D2450_a60 (stop fields lost) through the runner."""
+    approve_trial(bench)
+    queue = read_object(bench.root / "validation.queue.json")
+    assert len(queue["inputs"]["historical_variations"]) == 16
+    trial = read_object(bench.root / state(bench)["b01"]["result"])
+    for jid, rules in (("b23", 2), ("b29", 1)):
+        assert bench.main("run", "--confirm-production", "--only", jid) == 0
+        receipt = read_object(bench.root / state(bench)[jid]["result"])
+        detail = {c["name"]: c["detail"] for c in receipt["checks"]}
+        old = next(r for r in detail["settings_vs_existing"] if r["source_id"].endswith("u0p2_p6M"))
+        assert len(old["variations"]) == rules and old["mismatches"] == []
+        assert detail["settings_as_planned"]["recorded"][bx.CAP_KEY] == 2000
+    detail = {c["name"]: c["detail"] for c in trial["checks"]}
+    assert detail["settings_as_planned"]["recorded"]["qoi_stop_include_cp"] is False
+    assert [v["rule"] for r in detail["settings_vs_existing"] for v in r["variations"]] == [
+        "cp_window_in_stop_before_430bf9b"]
+
+
+def test_a_changed_historical_record_blocks_after_prepare(bench):
+    approve_trial(bench)
+    edit(bench.source / "campaign_v3/runs/diamond/D1225_a45" / STANDARD / "u0p2_p6M",
+         lambda m: {**m, "iterations_run": 3000})
+    with pytest.raises(Blocked, match="evidence changed after preparation"):
+        bench.main("run", "--confirm-production")
+
+
+def test_an_interrupted_solve_resumes_from_its_checkpoint_and_verifies(bench):
+    """The resume overwrites the attempt log with the fresh line; the stage log still proves it."""
+    prepared(bench)
+    bench.fake.behaviour[("P_p80_h00", "u0p05_p6M")] = ["interrupt_at_checkpoint"]
+    assert bench.main("run", "--confirm-production", "--only", "b01") == 2
+    assert bench.main("run", "--confirm-production", "--only", "b01", "--resume") == 0
+    receipt = read_object(bench.root / state(bench)["b01"]["result"])
+    assert receipt["modes"] == ["fresh", "checkpoint"]
+    init = next(c["detail"] for c in receipt["checks"] if c["name"] == "initialization")
+    assert init["ok"] and init["new"]["fresh"] == [] and init["new"]["fresh_stage_logs"] == ["stage_01_fresh.log"]
+    assert bench.main("review-trial", "--approve") == 0
+
+
+def test_a_checkpoint_of_other_settings_is_not_resumed(bench):
+    approve_trial(bench)
+    bench.fake.behaviour[("P_p100_h30", "u0p05_p6M")] = ["interrupt_at_checkpoint"]
+    assert bench.main("run", "--confirm-production") == 2
+    edit(bx.attempt_leaf(bench.root, next(j for j in bx.candidate_jobs() if j["id"] == "b02")),
+         lambda m: {**m, "qoi_stop_include_cp": True})
+    assert bench.main("run", "--confirm-production", "--resume") == 2
+    assert "not solved with this key's settings" in state(bench)["b02"]["reason"] and state(bench)["b03"]["status"] == "pending"

@@ -152,6 +152,17 @@ def print_preflight(inputs, free_gib, args):
                   passes_preferred_free=free_gib >= args.preferred_free_gib,
                   passes_need=free_gib >= disk["need_gib"])
     print("BENCHMARK_PREFLIGHT", json.dumps(report, ensure_ascii=False, default=str))
+    for run, rows in inputs["execution_policy"]["existing_by_velocity"].items():
+        for row in rows:
+            print("POLICY", run, len(row["leaves"]), "leaves", json.dumps(row["policy"]), "heads",
+                  [h[:7] for h in row["git_heads"]])
+    for run, policy in inputs["execution_policy"]["planned"].items():
+        print("POLICY planned", run, json.dumps(policy))
+    for leaf, found in inputs["historical_variations"].items():
+        for v in found["variations"]:
+            print("VARIATION", leaf, v["rule"], json.dumps(v["existing"]), "planned", json.dumps(v["planned"]),
+                  "iterations_run", found["execution"]["iterations_run"], found["execution"]["stop_reason"],
+                  found["execution"]["convergence_quality"], "-", v["basis"])
     problems = list(inputs["problems"])
     if free_gib < args.preferred_free_gib:
         problems.append(f"{free_gib:.1f} GiB free, preferred {args.preferred_free_gib:g} GiB")
@@ -254,6 +265,10 @@ class BenchmarkJob:
                     and manifest.get("mesh_sha256") == self.sealed["meshes"][self.job["id"]]["mesh_sha256"]
                     and number(manifest.get("u_target_ms")) == float(self.job["velocity"])
                     and number(manifest.get("p_gauge_pa")) == PRESSURE):
+                problems = bx.new_run_problems(self.sealed["settings"][self.job["id"]], manifest, complete=False)
+                if problems:
+                    raise Blocked(f"The checkpoint was not solved with this key's settings: {self.leaf}: "
+                                  f"{problems}") from None
                 return "checkpoint"
             raise Blocked(f"Attempt holds no verified final pair and no resumable checkpoint: {self.leaf}") from None
         self.preverify(manifest)
@@ -264,8 +279,7 @@ class BenchmarkJob:
 
     def preverify(self, manifest):
         """A saved final pair is only extracted again after its solve identity and settings are checked."""
-        fields = self.sealed["settings"][self.job["id"]]
-        mismatches, _ = bx.compare_manifest(fields["planned_fields"], fields["planned_solver_settings"], manifest)
+        mismatches = bx.new_run_problems(self.sealed["settings"][self.job["id"]], manifest)
         if (manifest.get("stop_reason") in (None, "", "RUNNING") or manifest.get("init_from")
                 or number(manifest.get("u_target_ms")) != float(self.job["velocity"]) or mismatches
                 or (self.leaf / "BROKEN").exists()):
@@ -369,13 +383,18 @@ class BenchmarkJob:
         check("staged_mesh_unchanged", staged.is_file() and sha256_file(staged) == sealed_mesh
               and not os.access(staged, os.W_OK), str(staged))
         settings = self.sealed["settings"][j["id"]]
+        planned_problems = bx.new_run_problems(settings, manifest)
+        check("settings_as_planned", not planned_problems, dict(problems=planned_problems,
+                                                                recorded=bx.execution_record(manifest)))
+        # The same comparison as preflight, and the same accepted variations as sealed.
+        sealed_variations = {r["source_id"]: r["variations"] for r in settings["references"]}
         references = []
         for ref in self.references():
-            ref_manifest = read_object(ref / "manifest.json")
-            mismatch, unverifiable = bx.compare_manifest(settings["planned_fields"], settings["planned_solver_settings"],
-                                                         manifest, post_run_reference=ref_manifest)
-            references.append(dict(source_id=ref.relative_to(self.source).as_posix(), mismatches=mismatch,
-                                   unverifiable=unverifiable))
+            name = ref.relative_to(self.source).as_posix()
+            found = bx.compare_reference(settings, read_object(ref / "manifest.json"), new=manifest)
+            if json.loads(json.dumps(found["variations"])) != sealed_variations.get(name):
+                found["mismatches"].append("historical variations differ from the sealed queue")
+            references.append(dict(source_id=name, **found))
         check("settings_vs_existing", references and not any(r["mismatches"] for r in references), references)
         materials, material_log = source_material_states(leaf)
         reference_materials, basis = None, None
@@ -390,7 +409,8 @@ class BenchmarkJob:
             reference_materials, basis = trial_materials, "approved trial"
         check("material_readbacks", reference_materials is not None and materials == reference_materials,
               dict(basis=basis, new=materials, reference=reference_materials))
-        init = initialization_check(leaf, manifest, self.references(), [s["mode"] for s in self.stages])
+        init = initialization_check(leaf, manifest, self.references(), [s["mode"] for s in self.stages],
+                                    fresh_stage_logs=sorted(self.attempt.glob("stage_*_fresh.log")))
         check("initialization", init["ok"], init)
         raw = read_object(reports / "raw_report_values.json").get("derived_values", {})
         layout = self.layout_check(raw)
@@ -471,9 +491,7 @@ class BenchmarkJob:
                 a, b = old.get(key), raw.get(key)
                 if a is None or b is None:
                     continue
-                same = (np.allclose(a, b, rtol=0, atol=LAYOUT_TOL_M) if isinstance(a, list) and isinstance(b, list)
-                        and len(a) == len(b) else a == b if not isinstance(a, float) else abs(a - b) <= LAYOUT_TOL_M)
-                if not same:
+                if not bx.same_layout(a, b, LAYOUT_TOL_M):
                     problems.append(f"{key} differs from {ref.name}: {a} -> {b}")
             compared.append(ref.relative_to(self.source).as_posix())
         if not compared:
@@ -542,20 +560,23 @@ def log_initialization(leaf):
     return found
 
 
-def initialization_check(leaf, manifest, references, modes):
+def initialization_check(leaf, manifest, references, modes, *, fresh_stage_logs=()):
     """The new solve started from a fresh hybrid initialization; nothing was copied in.
 
     Existing leaves are recorded as provenance only. Their logs can lack the fresh
     marker for reasons unrelated to how they started (a later continue or resume
     restarts the attempt-log numbering and overwrites ``*_solver_attempt1.log``), and
     two of them were initialised from another leaf; neither is compared with the new
-    solve or makes it fail.
+    solve or makes it fail. The new leaf loses its line the same way when the runner
+    resumes it from a checkpoint, so the attempt's own fresh stage logs, which carry the
+    same solver output and are never overwritten, count as well.
     """
     new = log_initialization(leaf)
+    new["fresh_stage_logs"] = [p.name for p in fresh_stage_logs if FRESH_MARKER in decode_output(p.read_bytes())]
     resumed = bool(new["checkpoint_resume:"])
     problems = []
-    if not new["fresh"]:
-        problems.append(f"no '{FRESH_MARKER}' in any solver log of the new leaf")
+    if not new["fresh"] and not new["fresh_stage_logs"]:
+        problems.append(f"no '{FRESH_MARKER}' in any solver log of the new leaf or its fresh stage")
     if manifest.get("init_from") or new["init_from: reading the source final data"]:
         problems.append("the new solve read an initial field from another leaf")
     if new["restart_continuation:"]:

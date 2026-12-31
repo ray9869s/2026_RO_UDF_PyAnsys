@@ -30,9 +30,11 @@ from collections import Counter
 from pathlib import Path
 
 from ro.campaign_geo_ids import CAMPAIGN_GEO_ID_ORDER, family_for_geo_id
+from ro.mesh_spec import effective_settings_sha256, legacy_manifest_mismatches
+from ro.monitor_change import CP_MONITOR_WINDOW
 from ro.solver_common import make_base_case_name, sha256_file
 from ro.validation_campaign import (
-    ALL_CAMPAIGNS, BENCHMARK_EXPANSION_CAMPAIGN, PRESSURE, STANDARD, UDF, UDF_SHA, historical_path, number,
+    ALL_CAMPAIGNS, BENCHMARK_EXPANSION_CAMPAIGN, PRESSURE, STANDARD, UDF, UDF_SHA, Blocked, historical_path, number,
     read_object,
 )
 
@@ -60,9 +62,6 @@ TEMPLATE_SHA = "0800c6970ed0ad1aee0eb25a8ab1344d1c83e53a0dbea9ceee3fb680bde35b6d
 # Consecutive execution failures (any cause) that stop the queue. License failures and
 # processes of unproven ownership stop it at the first occurrence.
 FAILURE_STREAK_LIMIT = 3
-# Run manifest fields an older revision did not always write. A missing value is never
-# replaced by today's default; these are reconstructed from the run's mesh identity.
-MESH_PROVENANCE_FIELDS = ("mesh_spec_sha256", "mesh_spec_effective_sha256")
 
 # order, group, family, geometry, velocity m/s, mesh, audit median solve+extract hours, final pair GiB
 CANDIDATES = (
@@ -151,11 +150,25 @@ RUN_SETTING_FIELDS = ("p_gauge_pa", "inlet_bc_type", "udf_version", "analytic_cw
                       "processor_count", "qoi_stop_criterion", "qoi_previous_values_to_consider",
                       "qoi_initial_values_to_ignore", "qoi_stop_include_cp", "qoi_window_after_ramp")
 SOLVER_SETTING_FIELDS = ("max_iterations", "residual_target", "operating_pressure", "viscous_model")
-# Fields only a finished solve or extraction records.
-POST_RUN_FIELDS = ("ramp_full_iteration", "qoi_stop_reports", "cp_monitor_name", "cp_monitor_scope",
-                   "n_lead_excluded", "excluded_length_m", "window_length_m", "window_table_version",
+# Fields only a finished solve or extraction records, with no value planned beforehand:
+# the new run is compared with every existing leaf, and preflight requires the existing
+# leaves to agree with each other (no new solve could match both sides of a disagreement).
+POST_RUN_FIELDS = ("n_lead_excluded", "excluded_length_m", "window_length_m", "window_table_version",
                    "window_source", "window_table_mesh_id")
 POST_RUN_SOLVER_FIELDS = ("viscous_state", "discretization_schemes", "turbulent_schmidt_number")
+# The campaign_v3 stop: residuals plus these monitors (solver_code_260616). cp_window is always
+# recorded as a diagnostic; it is in the stop only when qoi_stop_include_cp is True.
+STOP_REPORTS = ("lmh_udm_avg", "pressure_drop_spacer")
+CP_MONITOR_SCOPE = "window"
+# Execution policy: when the iterations end, never what is solved. A difference from the plan
+# is accepted only through historical_variations(), from the leaf's own record and git history.
+STOP_POLICY_KEYS = ("qoi_stop_include_cp", "qoi_stop_reports")
+CAP_KEY = "solver_settings.max_iterations"
+POLICY_KEYS = (*STOP_POLICY_KEYS, "cp_monitor_name", "cp_monitor_scope", CAP_KEY)
+# Every historical difference found by the 2026-12-31 preflight is on a 0.20 m/s leaf.
+HISTORICAL_VARIATION_RUNS = ("u0p2_p6M",)
+# A new run must record these; elsewhere a missing value is listed, not refused.
+REQUIRED_NEW_KEYS = ("mesh_sha256", "mesh_spec_sha256", "mesh_spec_effective_sha256", *POLICY_KEYS)
 RAW_LAYOUT_FIELDS = ("unit_cell_boundary_x_m", "spacer_cell_numbers", "n_lead_excluded", "n_trail_excluded",
                      "spacer_x_in_m", "spacer_x_out_m", "spacer_length_m", "n_inlet_spacer_cells_excluded")
 FAILED_STOPS = {"stop_reason_determination_failed", "iteration_unknown", "unknown_early_stop", "solver_failed"}
@@ -359,6 +372,7 @@ def classify_leaf(leaf, *, verify_hashes=False):
                 init_from_source=(m.get("init_from") or {}).get("leaf") if isinstance(m.get("init_from"), dict)
                 else m.get("init_from"),
                 reconstructed_class=_reconstructed_class(m) if m else None,
+                execution=execution_record(m) if m else None,
                 manifest_sha256=sha256_file(leaf / "manifest.json") if (leaf / "manifest.json").is_file() else None,
                 problems=problems)
 
@@ -523,6 +537,36 @@ def cad_evidence(source, job, plan, mesh_dir):
 
 
 # -- settings comparison -----------------------------------------------------------------
+def effective_spec_evidence(plan, mesh_manifest):
+    """The effective mesh-spec fingerprint a solve on this mesh records, and what it rests on.
+
+    Three different hashes: ``mesh_sha256`` is the mesh file; ``mesh_spec_sha256`` the bytes of
+    the whole spec file; ``mesh_spec_effective_sha256`` the settings that spec resolves to for
+    one geometry. The solver writes the mesh manifest's effective hash, else the requested one
+    (``_stamp_campaign_provenance``: ``recorded or requested``). A mesh older than the field has
+    none, so the requested fingerprint is computed here from the resolved settings and accepted
+    only when the mesh manifest's own recorded parameters equal those settings. No value is
+    taken from a run manifest. The aspect ceiling of ``_ar250`` is not a spec field: that mesh
+    is told apart by its mesh id, threshold and file hash, not by this fingerprint.
+    """
+    requested = effective_settings_sha256(plan["spec_effective"])
+    if plan["solver"].get("mesh_spec_effective_sha256") != requested:
+        raise ValueError(f"the planned solve requests effective spec "
+                         f"{plan['solver'].get('mesh_spec_effective_sha256')}, its settings give {requested}")
+    recorded = mesh_manifest.get("mesh_spec_effective_sha256")
+    if recorded not in (None, ""):
+        if recorded != requested:
+            raise ValueError(f"mesh_spec_effective_sha256: mesh manifest {recorded}, planned settings {requested}")
+        basis = "recorded on the mesh manifest and equal to the planned settings"
+    else:
+        differences = legacy_manifest_mismatches(mesh_manifest, plan["spec_effective"])
+        if differences:
+            raise ValueError("the mesh manifest records no mesh_spec_effective_sha256 and its parameters differ "
+                             "from the planned settings: " + "; ".join(differences))
+        basis = "not recorded on the mesh manifest; computed from the planned settings, which equal its parameters"
+    return dict(value=requested, recorded_on_mesh=recorded or None, basis=basis, settings=plan["spec_effective"])
+
+
 def expected_run_fields(plan, mesh_manifest):
     from configs import run_config
     from ro.fluent_launch import resolve_fluent_mpi
@@ -538,7 +582,7 @@ def expected_run_fields(plan, mesh_manifest):
         checkpoint_every=solver.get("checkpoint_every"),
         mesh_sha256=mesh_manifest.get("mesh_sha256"),
         mesh_spec_sha256=solver.get("mesh_spec_sha256", mesh_manifest.get("mesh_spec_sha256")),
-        mesh_spec_effective_sha256=mesh_manifest.get("mesh_spec_effective_sha256"),
+        mesh_spec_effective_sha256=effective_spec_evidence(plan, mesh_manifest)["value"],
         fluent_mpi=resolve_fluent_mpi(solver.get("fluent_mpi", run_config.fluent_mpi)),
         processor_count=solver.get("processor_count", run_config.processor_count),
         **{k: solver.get(k) for k in ("qoi_stop_criterion", "qoi_previous_values_to_consider",
@@ -546,6 +590,18 @@ def expected_run_fields(plan, mesh_manifest):
     )
     settings = {k: solver.get(k, getattr(run_config, k, None)) for k in SOLVER_SETTING_FIELDS}
     return fields, settings
+
+
+def expected_stop_record(plan):
+    """The stop fields the solver writes for the planned solve, known before it runs."""
+    from configs import run_config
+
+    solver = plan["solver"]
+    if solver.get("enable_cp_live_monitor"):
+        raise ValueError("cp_live is not part of the benchmark policy (Fluent 25.1 cannot evaluate it)")
+    return dict(ramp_full_iteration=solver.get("ramp_full_iteration", run_config.ramp_full_iteration),
+                qoi_stop_reports=[*STOP_REPORTS, *([CP_MONITOR_WINDOW] if solver.get("qoi_stop_include_cp") else [])],
+                cp_monitor_name=CP_MONITOR_WINDOW, cp_monitor_scope=CP_MONITOR_SCOPE)
 
 
 def _same(a, b):
@@ -585,54 +641,276 @@ def window_provenance(geo, manifest, table=None):
     return problems
 
 
-def field_coverage(job_id, expected_fields, expected_settings, compared):
-    """Each planned value must be recorded and equal on at least one existing leaf of the geometry.
+def planned_values(settings):
+    """Every value known before the solve, by manifest key (``solver_settings.<key>`` for nested ones)."""
+    return {**settings["planned_fields"], **settings["planned_stop_record"],
+            **{f"solver_settings.{k}": v for k, v in settings["planned_solver_settings"].items()}}
 
-    A field a leaf did not record is listed as missing (never filled with a current
-    default); a key that no existing leaf of the geometry records, or reconstructs from
-    independent evidence, is a blocking reason.
+
+def recorded_value(manifest, key):
+    section, _, name = key.rpartition(".")
+    return (manifest.get(section) or {} if section else manifest).get(name)
+
+
+def setting_differences(settings, manifest):
+    """``({key: (recorded, planned)}, [keys not recorded])`` of one manifest against the plan."""
+    differences, missing = {}, []
+    for key, want in planned_values(settings).items():
+        value = recorded_value(manifest, key)
+        if value is None:
+            if want is not None:
+                missing.append(key)
+        elif not _same(value, want):
+            differences[key] = (value, want)
+    return differences, missing
+
+
+def new_run_problems(settings, manifest, *, complete=True):
+    """The new run against its own plan: nothing may differ, and (``complete``) the mesh and policy are recorded.
+
+    Used on a saved final pair before it is only extracted, on a checkpoint before it is
+    resumed (``complete=False``: an interrupted setup rewrites the manifest before the stop
+    fields) and on the finished key. Historical variations never apply here.
     """
-    problems = []
-    keys = [k for k, v in expected_fields.items() if v is not None] + [
-        f"solver_settings.{k}" for k in expected_settings]
-    for key in keys:
-        if not any(key not in c["unverifiable"] or key in c["reconstructed"] for c in compared):
-            problems.append(f"{job_id}: no existing leaf of this geometry records {key}; physical equivalence of "
-                            "that setting cannot be shown")
+    differences, missing = setting_differences(settings, manifest)
+    problems = [f"{k}: new {a!r}, planned {b!r}" for k, (a, b) in differences.items()]
+    if complete:
+        problems += [f"{k}: not recorded by the new run" for k in REQUIRED_NEW_KEYS if k in missing]
     return problems
 
 
-def compare_manifest(expected_fields, expected_settings, manifest, *, post_run_reference=None):
-    """``(mismatches, unverifiable)`` of one existing manifest against the planned solve."""
-    mismatches, unverifiable = [], []
-    for key, want in expected_fields.items():
-        if key not in manifest or manifest.get(key) is None:
-            if want is not None:
-                unverifiable.append(key)
+def execution_record(manifest):
+    """How a leaf was run and ended. The cap, the iterations reached and the gate are separate facts."""
+    from ro.init_from import INIT_FROM_FIELD
+
+    init = manifest.get(INIT_FROM_FIELD)
+    return dict({k: recorded_value(manifest, k) for k in POLICY_KEYS}, git_head=manifest.get("git_head"),
+                iterations_run=manifest.get("iterations_run"), stop_reason=manifest.get("stop_reason"),
+                convergence_quality=manifest.get("convergence_quality"), **{"continue": manifest.get("continue")},
+                archived_caps=_archived_caps(manifest), final_provenance=manifest.get("final_provenance"),
+                init_from=init.get("leaf") if isinstance(init, dict) else init)
+
+
+def _archived_caps(manifest):
+    """Iteration caps of the earlier attempts of a leaf, oldest first."""
+    return [(a.get("solver_settings") or {}).get("max_iterations")
+            for a in manifest.get("solver_settings_attempts") or [] if isinstance(a, dict)]
+
+
+def _continue_record(manifest):
+    record = manifest.get("continue")
+    if not isinstance(record, dict) or not all(
+            type(record.get(k)) is int and record[k] > 0 for k in ("start", "target", "continue_every")):
+        return None
+    return record
+
+
+@functools.lru_cache(maxsize=None)
+def revision_stop_rule(head):
+    """What the code at ``head`` did with CP in the campaign_v3 stop, read from that revision."""
+    unknown = dict(cp_always_in_stop=None, continue_inherits_rule=None)
+    if not isinstance(head, str) or re.fullmatch(r"[0-9a-f]{40}", head) is None:
+        return unknown
+    stop = git("show", f"{head}:src/ro/convergence_stop.py")
+    driver = git("show", f"{head}:scripts/mfbo/mesh_study_case.py")
+    if stop is None or driver is None:
+        return unknown
+    values = [value for function in ast.parse(stop).body
+              if isinstance(function, ast.FunctionDef) and function.name == "campaign_v3_stop_overrides"
+              for node in ast.walk(function) if isinstance(node, ast.Dict)
+              for key, value in zip(node.keys, node.values)
+              if isinstance(key, ast.Constant) and key.value == "qoi_stop_include_cp"]
+    return dict(cp_always_in_stop=len(values) == 1 and isinstance(values[0], ast.Constant) and values[0].value is True,
+                continue_inherits_rule="def inherit_recorded_stop_rule(" in driver)
+
+
+def _cp_stop_variation(planned, manifest):
+    """0.20 m/s leaves solved before 430bf9b: cp_window was one more condition of the stop."""
+    reasons = []
+    if manifest.get("qoi_stop_include_cp") is not True or planned["qoi_stop_include_cp"] is not False:
+        reasons.append("only a recorded CP stop against a plan without it is known")
+    wanted = [*STOP_REPORTS, CP_MONITOR_WINDOW]
+    if manifest.get("qoi_stop_reports") != wanted:
+        reasons.append(f"qoi_stop_reports {manifest.get('qoi_stop_reports')!r} is not {wanted}")
+    if (manifest.get("cp_monitor_name"), manifest.get("cp_monitor_scope")) != (CP_MONITOR_WINDOW, CP_MONITOR_SCOPE):
+        reasons.append(f"CP monitor {manifest.get('cp_monitor_name')!r}/{manifest.get('cp_monitor_scope')!r} is not "
+                       f"{CP_MONITOR_WINDOW}/{CP_MONITOR_SCOPE}")
+    head = manifest.get("git_head")
+    rule, continued = revision_stop_rule(head), _continue_record(manifest)
+    basis = None
+    if rule["cp_always_in_stop"]:
+        basis = f"the campaign_v3 stop at {str(head)[:12]} always contained the CP monitor"
+    elif rule["continue_inherits_rule"] and continued:
+        basis = f"continued at {str(head)[:12]}, which keeps the stop rule the leaf was first solved with"
+    else:
+        reasons.append(f"the code at {str(head)[:12]} does not explain CP in the stop")
+    return basis, reasons
+
+
+def _cap_variation(planned, manifest):
+    """Leaves first continued before 2728bc0: a continue chunk target replaced the recorded cap.
+
+    ``571b3c2`` wrote each chunk's absolute target into ``solver_settings.max_iterations``;
+    ``2728bc0`` moved it to the ``continue`` record but restored whatever cap it found. The
+    original solve's cap is still on the archived attempts.
+    """
+    cap, original = recorded_value(manifest, CAP_KEY), planned[CAP_KEY]
+    record, archived = _continue_record(manifest), _archived_caps(manifest)
+    reasons = []
+    if record is None:
+        reasons.append("no continue record")
+    elif not (type(cap) is int and original < cap <= record["target"] and original <= record["start"] <= cap
+              and (cap - original) % record["continue_every"] == 0):
+        reasons.append(f"{cap!r} is not a chunk target of the continue {record}")
+    if not archived or archived[0] != original:
+        reasons.append(f"the first archived attempt has cap {archived[0] if archived else None!r}, not {original}")
+    return (f"continue chunk target written over the original cap {original}, which the first archived attempt "
+            "still records"), reasons
+
+
+def historical_variations(settings, manifest, differences):
+    """Accepted differences of one existing leaf, and why the other policy differences are refused.
+
+    Two rules, both limited to ``HISTORICAL_VARIATION_RUNS`` and both proven from the leaf's
+    manifest and the repository history; every accepted one is returned for the report, the
+    sealed queue and the receipts. Physics, mesh, discretisation and window fields have no rule.
+    """
+    planned = planned_values(settings)
+    accepted, refused = [], {}
+    for rule, keys, check in (("cp_window_in_stop_before_430bf9b", STOP_POLICY_KEYS, _cp_stop_variation),
+                              ("continue_target_recorded_as_cap_before_2728bc0", (CAP_KEY,), _cap_variation)):
+        found = [k for k in keys if k in differences]
+        if not found:
             continue
-        if not _same(manifest[key], want):
-            mismatches.append(f"{key}: existing {manifest[key]!r}, planned {want!r}")
-    recorded = manifest.get("solver_settings") or {}
-    for key, want in expected_settings.items():
-        if key not in recorded:
-            unverifiable.append(f"solver_settings.{key}")
-        elif not _same(recorded[key], want):
-            mismatches.append(f"solver_settings.{key}: existing {recorded[key]!r}, planned {want!r}")
-    if post_run_reference is not None:
-        for key in POST_RUN_FIELDS:
-            a, b = post_run_reference.get(key), manifest.get(key)
+        basis, reasons = check(planned, manifest)
+        if manifest.get("run_id") not in HISTORICAL_VARIATION_RUNS:
+            reasons = [f"no historical variation is known for {manifest.get('run_id')}", *reasons]
+        if reasons:
+            refused.update({k: "; ".join(reasons) for k in found})
+        else:
+            accepted.append(dict(rule=rule, keys=found, existing={k: differences[k][0] for k in found},
+                                 planned={k: differences[k][1] for k in found}, basis=basis,
+                                 ended_at_iteration_cap=manifest.get("stop_reason") == "max_iter_reached"))
+    return accepted, refused
+
+
+def compare_reference(settings, manifest, *, new=None):
+    """One existing leaf against the plan and, after the solve, against the new run manifest.
+
+    The only comparison with an existing leaf: preflight, the run-time evidence check and the
+    check of a finished key all call it, so a difference cannot pass one and fail another.
+    """
+    differences, missing = setting_differences(settings, manifest)
+    accepted, refused = historical_variations(settings, manifest, differences)
+    covered = {k for v in accepted for k in v["keys"]}
+    mismatches = [f"{k}: existing {a!r}, planned {b!r}" + (f" ({refused[k]})" if k in refused else "")
+                  for k, (a, b) in differences.items() if k not in covered]
+    if new is not None:
+        for key in (*POST_RUN_FIELDS, *(f"solver_settings.{k}" for k in POST_RUN_SOLVER_FIELDS)):
+            a, b = recorded_value(manifest, key), recorded_value(new, key)
             if a is None or b is None:
-                unverifiable.append(key)
+                missing.append(key)
             elif not _same(a, b):
                 mismatches.append(f"{key}: existing {a!r}, new {b!r}")
-        ref_settings = post_run_reference.get("solver_settings") or {}
-        for key in POST_RUN_SOLVER_FIELDS:
-            a, b = ref_settings.get(key), recorded.get(key)
-            if a is None or b is None:
-                unverifiable.append(f"solver_settings.{key}")
-            elif a != b:
-                mismatches.append(f"solver_settings.{key}: existing {a!r}, new {b!r}")
-    return mismatches, sorted(set(unverifiable))
+    return dict(mismatches=mismatches, unverifiable=sorted(set(missing)), variations=accepted)
+
+
+def field_coverage(job_id, settings, compared):
+    """Each planned value must be recorded and equal on at least one existing leaf of the geometry.
+
+    A field a leaf did not record is listed as missing (never filled with a current default)
+    and an accepted historical variation is not a precedent; a key without any leaf that
+    records the planned value, or reconstructs it from independent evidence, blocks.
+    """
+    def shown(key, c):
+        return key in c["reconstructed"] or (key not in c["unverifiable"]
+                                             and not any(key in v["keys"] for v in c["variations"]))
+
+    return [f"{job_id}: no existing leaf of this geometry records {key} as planned; equivalence of that setting "
+            "cannot be shown"
+            for key, want in planned_values(settings).items()
+            if want is not None and not any(shown(key, c) for c in compared)]
+
+
+def policy_by_velocity(scan):
+    """Execution policies recorded by the complete benchmark leaves at each velocity (nothing assumed equal)."""
+    table = {}
+    for leaf in scan["leaves"]:
+        if leaf["status"] != "complete":
+            continue
+        policy = {k: leaf["execution"][k] for k in POLICY_KEYS}
+        rows = table.setdefault(leaf["run"], [])
+        row = next((r for r in rows if r["policy"] == policy), None)
+        if row is None:
+            row = dict(policy=policy, leaves=[], git_heads=[])
+            rows.append(row)
+        row["leaves"].append(leaf["source_id"])
+        row["git_heads"] = sorted({*row["git_heads"], str(leaf["git_head"])})
+    return dict(sorted(table.items()))
+
+
+def velocity_policy_problems(run, settings, table):
+    """The planned policy must be the one every existing leaf at this velocity records."""
+    planned = {k: planned_values(settings)[k] for k in POLICY_KEYS}
+    rows = table.get(run, [])
+    problems = [f"{run}: {len(r['leaves'])} existing leaves at this velocity record {k}={r['policy'][k]!r}, "
+                f"planned {planned[k]!r} (first: {r['leaves'][0]})"
+                for r in rows for k in POLICY_KEYS
+                if r["policy"][k] is not None and not _same(r["policy"][k], planned[k])]
+    if not any(r["policy"] == planned for r in rows):
+        problems.append(f"{run}: no existing leaf at this velocity records the planned policy {planned}")
+    return problems
+
+
+def same_layout(a, b, tolerance=1e-9):
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(same_layout(x, y, tolerance) for x, y in zip(a, b))
+    if isinstance(a, float) or isinstance(b, float):
+        return abs(a - b) <= tolerance
+    return a == b
+
+
+def post_run_basis(source, refs, *, trial):
+    """What the checks after a solve compare with, tested before any solve.
+
+    A finished key is compared with every existing leaf on values nobody can plan (viscous
+    state, schemes, window layout, inlet flow) and on the material readbacks of the first leaf
+    that has them. Leaves that disagree with each other would refuse any result, and a trial
+    without a material readback to compare with could never pass: both are found here.
+    """
+    drivers()
+    from mfbo.validation_worker import source_material_states
+
+    problems, materials, first, flow = [], {}, {}, {}
+    for ref in refs:
+        leaf, name = source / ref["source_id"], ref["source_id"]
+        manifest = read_object(leaf / "manifest.json")
+        raw = read_object(leaf / "post/reports/raw_report_values.json").get("derived_values", {})
+        values = {**{k: recorded_value(manifest, k) for k in (
+            *POST_RUN_FIELDS, *(f"solver_settings.{k}" for k in POST_RUN_SOLVER_FIELDS))},
+            **{f"raw.{k}": raw.get(k) for k in RAW_LAYOUT_FIELDS}}
+        try:
+            values["material_readbacks"] = source_material_states(leaf)[0]
+            materials[name] = "available"
+        except (Blocked, OSError, ValueError) as exc:
+            materials[name] = f"unavailable: {type(exc).__name__}: {exc}"
+        for key, value in values.items():
+            if value is None:
+                continue
+            other, wanted = first.setdefault(key, (name, value))
+            if not (same_layout(value, wanted) if key.startswith("raw.") else _same(value, wanted)):
+                problems.append(f"existing leaves disagree on {key}, no new solve can match both: {other} {wanted!r}, "
+                                f"{name} {value!r}")
+        inflow = number(raw.get("m_in_with_sources"))
+        if inflow and ref["velocity"]:
+            flow[name] = abs(inflow) / ref["velocity"]
+    if not flow:
+        problems.append("no existing leaf records the inlet mass flow the finished key is compared with")
+    elif max(flow.values()) / min(flow.values()) > (1 + FLOW_SCALING_TOLERANCE) / (1 - FLOW_SCALING_TOLERANCE):
+        problems.append(f"inlet mass flow does not scale with velocity among the existing leaves: {flow}")
+    if trial and "material_readbacks" not in first:
+        problems.append(f"no existing leaf has material readbacks to compare the trial with: {materials}")
+    return dict(materials=materials, inlet_flow_per_velocity=flow, problems=problems)
 
 
 # -- UDF and revisions --------------------------------------------------------------------
@@ -691,7 +969,8 @@ def head_evidence(head, geos):
                 problems.append(f"evaluation window of {geo} changed since {head[:12]}: {a} -> {b}")
     changed = git("diff", "--name-only", head, "--", *SOLVER_FILES, *POST_FILES) or ""
     files = [line for line in changed.splitlines() if line]
-    return dict(head=head, present=True, udf_sha256=udf_sha, problems=problems, literal_changes=info,
+    return dict(head=head, present=True, udf_sha256=udf_sha, stop_rule=revision_stop_rule(head), problems=problems,
+                literal_changes=info,
                 changed_solver_files=[f for f in files if f in SOLVER_FILES],
                 changed_postprocessing_files=[f for f in files if f in POST_FILES])
 
@@ -928,7 +1207,8 @@ def preflight_inputs(source, root, *, include_sin, reserve_gib, hash_meshes=True
     scan = scan_campaign(source, verify_hashes=verify_final_hashes)
     inventory = inventory_check(scan, include_sin=include_sin)
     problems += inventory["problems"]
-    refs, meshes, cads, settings, case_udfs = {}, {}, {}, {}, {}
+    refs, meshes, cads, settings, case_udfs, basis = {}, {}, {}, {}, {}, {}
+    policies, policy_problems = policy_by_velocity(scan), []
     for job in jobs:
         refs[job["id"]] = references(scan, job)
         if not refs[job["id"]]:
@@ -941,37 +1221,55 @@ def preflight_inputs(source, root, *, include_sin, reserve_gib, hash_meshes=True
             if plan["geometry_root"] != (source / "geometries_pmdb").as_posix():
                 raise ValueError(f"the solve reads CAD from {plan['geometry_root']}, not {source / 'geometries_pmdb'}")
             cads[job["id"]] = cad_evidence(source, job, plan, directory)
+            mesh_manifest = read_object(directory / "manifest.json")
+            effective_spec = effective_spec_evidence(plan, mesh_manifest)
+            fields, solver_settings = expected_run_fields(plan, mesh_manifest)
+            planned = dict(planned_fields=fields, planned_solver_settings=solver_settings,
+                           planned_stop_record=expected_stop_record(plan))
         except (OSError, ValueError, RuntimeError, KeyError) as exc:
             problems.append(f"{job['id']} {job['geo']}: {exc}")
             continue
-        fields, solver_settings = expected_run_fields(plan, read_object(directory / "manifest.json"))
         compared = []
         for ref in refs[job["id"]]:
             manifest = read_object(source / ref["source_id"] / "manifest.json")
-            mismatch, unverifiable = compare_manifest(fields, solver_settings, manifest)
-            if ref["mesh_sha256"] != meshes[job["id"]]["mesh_sha256"]:
+            found = compare_reference(planned, manifest)
+            mismatch, unverifiable = found["mismatches"], found["unverifiable"]
+            same_mesh = ref["mesh_sha256"] == meshes[job["id"]]["mesh_sha256"]
+            if not same_mesh:
                 mismatch.append(f"run mesh_sha256 {ref['mesh_sha256']} differs from the mesh file")
             reconstructed = {}
-            for key in MESH_PROVENANCE_FIELDS:
-                if key in unverifiable and ref["mesh_sha256"] == meshes[job["id"]]["mesh_sha256"] \
-                        and meshes[job["id"]].get(key) == fields.get(key):
-                    reconstructed[key] = (f"not recorded on the run; its mesh_sha256 {ref['mesh_sha256'][:12]} is the "
-                                          f"sealed mesh whose manifest records {str(fields.get(key))[:12]}")
+            if same_mesh and "mesh_spec_sha256" in unverifiable \
+                    and meshes[job["id"]]["mesh_spec_sha256"] == fields["mesh_spec_sha256"]:
+                reconstructed["mesh_spec_sha256"] = (
+                    f"not recorded on the run; its mesh_sha256 {ref['mesh_sha256'][:12]} is the sealed mesh whose "
+                    f"manifest records {str(fields['mesh_spec_sha256'])[:12]}")
+            if same_mesh and "mesh_spec_effective_sha256" in unverifiable:
+                reconstructed["mesh_spec_effective_sha256"] = (
+                    f"not recorded on the run; its mesh_sha256 {ref['mesh_sha256'][:12]} is the sealed mesh, whose "
+                    f"effective fingerprint is {effective_spec['value'][:12]}: {effective_spec['basis']}")
             mismatch += [f"window: {w}" for w in window_provenance(job["geo"], manifest)]
             difference = template_difference(job, ref["run"])
             if set(difference) - {"run_id", "case_name", "inlet_velocity_value"}:
                 mismatch.append(f"solver template differs beyond velocity and identity: {difference}")
             compared.append(dict(source_id=ref["source_id"], mismatches=mismatch, unverifiable=unverifiable,
+                                 variations=found["variations"], execution=execution_record(manifest),
                                  reconstructed=reconstructed, template_difference=difference,
                                  initialization="init_from " + str(ref["init_from_source"]) if ref["init_from"]
                                  else "no init_from recorded"))
             problems += [f"{job['id']} vs {ref['source_id']}: {m}" for m in mismatch]
             case_udfs.setdefault(ref["source_id"], case_udf_evidence(source, ref["source_id"], ref["velocity"]))
-        problems += field_coverage(job["id"], fields, solver_settings, compared)
-        settings[job["id"]] = dict(planned_fields=fields, planned_solver_settings=solver_settings,
+        problems += field_coverage(job["id"], planned, compared)
+        policy_problems += [p for p in velocity_policy_problems(job["run"], planned, policies)
+                            if p not in policy_problems]
+        key = f"{job['geo']}/{job['mesh']}"
+        if key not in basis or job["trial"]:
+            basis[key] = post_run_basis(source, refs[job["id"]], trial=job["trial"])
+            problems += [f"{key}: {p}" for p in basis[key]["problems"]]
+        settings[job["id"]] = dict(planned, effective_spec=effective_spec,
                                    velocity=float(job["velocity"]), planned_case_udf_sha256=planned_udf(job["velocity"]),
                                    argv=study_argv(job, root / "jobs" / job["id"] / "a01" / "d", python="{python}"),
                                    references=compared)
+    problems += policy_problems
     problems += [f"{e['leaf']}: case-local UDF {e['reason']}" for e in case_udfs.values() if not e["ok"]]
     udf_by_velocity = historical_case_udfs(source, scan)
     problems += udf_by_velocity["problems"]
@@ -1002,13 +1300,20 @@ def preflight_inputs(source, root, *, include_sin, reserve_gib, hash_meshes=True
         template_case=dict(path=str(template), sha256=template_sha, expected=TEMPLATE_SHA,
                            note="not in git and not recorded by the original runs; equivalence is checked "
                                 "on the trial through Fluent's material readbacks and recorded solver state"),
+        execution_policy=dict(
+            planned={j["run"]: {k: planned_values(settings[j["id"]])[k] for k in POLICY_KEYS} for j in jobs
+                     if j["id"] in settings},
+            existing_by_velocity=policies),
+        historical_variations={c["source_id"]: dict(variations=c["variations"], execution=c["execution"])
+                               for s in settings.values() for c in s["references"] if c["variations"]},
+        post_run_basis=basis,
         unverifiable=sorted({u for s in settings.values() for c in s["references"] for u in c["unverifiable"]}),
         problems=problems)
 
 
 # Keys compared between the sealed preparation and the evidence at run time.
 RUN_TIME_KEYS = ("include_sin", "jobs", "references", "meshes", "cad", "settings", "case_udfs", "case_udf_by_velocity",
-                 "udf", "revisions", "template_case")
+                 "udf", "revisions", "template_case", "execution_policy", "historical_variations", "post_run_basis")
 
 
 def stable(inputs):
